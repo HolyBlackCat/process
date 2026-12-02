@@ -9,7 +9,7 @@ override WINDOWS := $(filter-out 0,$(WINDOWS))
 
 EXT_EXE := $(if $(WINDOWS),.exe)
 
-EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes
+EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes async_manager_basics
 # Converts a name of one of the text executables (one of `EXECUTABLES`) to a path to it.
 override exe_name = $(OUTPUT_DIR)/$1$(EXT_EXE)
 
@@ -39,7 +39,7 @@ override rm_file = $(call safe_shell_exec,rm -f $(call quote,$(DUMMY_FILE)))
 
 # Don't forget to add all test targets here.
 .PHONY: test_all
-test_all: test_file_io test_redirects test_pipes
+test_all: test_file_io test_redirects test_pipes test_async_manager_basics
 
 ifneq ($(WINDOWS),)
 EXECUTABLES += win_arg_escaping
@@ -256,6 +256,8 @@ test_pipes: $(call exe_name,scripted_pipes) $(call exe_name,scripted_io)
 	# * Closing stderr. On POSIX this would crash if `scripted_io` didn't ignore `SIGPIPE`. We ignore it to make the results consistent with Windows.
 	$< pipe_stderr -- $(call exe_name,scripted_io) use_stderr write Hello wait 100 write_fails -- use_stderr read Hello end_of_buffer close_read_pipe
 
+test_async_manager_basics: $(call exe_name,async_manager_basics)
+	$<
 
 ifneq ($(WINDOWS),)
 .PHONY: test_win_arg_escaping

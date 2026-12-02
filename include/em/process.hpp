@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -35,8 +37,6 @@
 
 
 #ifdef _WIN32
-
-#include <memory>
 
 #pragma push_macro("NOMINMAX")
 #pragma push_macro("WIN32_LEAN_AND_MEAN")
@@ -1248,6 +1248,76 @@ namespace em::Proc
         return "??";
     }
 
+    namespace detail
+    {
+        #ifdef _WIN32
+        // Call this if a read/write operation returned failure, pass `GetLastError()`.
+        // Pass `is_read == true` if this was a read, `false` for write.
+        // Returns the meaning of `error`. Or returns `IoResult::error` if something actually went wrong.
+        [[nodiscard]] inline IoResult ReadWriteErrorToResult(bool is_read, DWORD error)
+        {
+            if (error == ERROR_NO_DATA)
+            {
+                // Specifically on write ends of pipes this means EOF. Why?!
+                // This better not happen randomly on blocking read pipes. It shouldn't.
+                return is_read ? IoResult::retry_later : IoResult::end_of_stream;
+            }
+
+            // EOF or pipe disconnected?
+            if (
+                // Mostly certain about this. But this should only happen on reads, since writes get `ERROR_NO_DATA`, which is handled above.
+                error == ERROR_BROKEN_PIPE ||
+                // Apparently this happens when the server side of the pipe (a concept from named pipes, idk which end is the server on anonymous pipes, Claude thinks it should be the read end)
+                //   kicks the client from the pipe using `DisconnectNamedPipe()`, which keeps the server end alive and ready to accept more connections.
+                // So for us this normally doesn't happen, but still nice to have it.
+                // Also notably this discards the contents of the pipe buffer. Though a well-behaved server can use `FlushFileBuffers()` to wait until the buffer is empty and only then kick the client.
+                // I'm not 100% sure if this should be `end_of_stream` or an error. I think `end_of_stream` is better.
+                error == ERROR_PIPE_NOT_CONNECTED ||
+                // This normally shouldn't happen, since EOFs seem to be reported by `ReadFile()` returning true (success) and setting `processed_size == 0`. Maybe can happen for async operations?
+                error == ERROR_HANDLE_EOF
+            )
+            {
+                return IoResult::end_of_stream;
+            }
+
+            return IoResult::error;
+        }
+
+        // Call this if a read/write operation returned success, but zero bytes.
+        // Pass `is_read == true` if this was a read, `false` for write.
+        [[nodiscard]] inline IoResult ReadWriteZeroBytesToResult(bool is_read)
+        {
+            // For reads, this is EOF.
+            // Yes, this is a bit weird, but this is how `ReadFile()` normally reports it, apparently.
+            // The WinAPI docs claim that `ok == true && processed_size == 0` can also happen on a read end of a pipe when the other end calls `WriteFile()` with length 0,
+            //   but LLM-assisted testing shows that it's only the case for message-mode pipes, not our regular byte-mode pipes (tried writing first and then reading, and tried blocking a read first, and then writing from another thread).
+            // For writes, this supposedly indicates the pipe buffer being full.
+            return is_read ? IoResult::end_of_stream : IoResult::retry_later;
+        }
+        #endif
+    }
+
+    // Is an IO stream handle inheritable by child processes?
+    enum class Inherit : bool
+    {
+        // Never inherited. Must not be used as an IO stream redirection, nor passed to `MiscParams::inherit_handles`.
+        no = false,
+
+        // Inherited if used as an IO stream redirection, or if allowed by `MiscParams::inherit_handles`.
+        //
+        // Note that our default for inheriting handles differs from the default of the underlying OS APIs.
+        // Our `MiscParams::inherit_handles` is set to inherit nothing by default, while the underlying APIs (if you call them directly or with another library) default to inherit all handles that have this flag enabled.
+        always = true,
+
+        // Inherited if used as an IO stream redirection. Must not be passed to `MiscParams::inherit_handles`. Unspecified if this gets inherited with `all_handles` or not (see OS-specific value below).
+        as_stdio_stream =
+        #ifdef _WIN32
+            true, // Must be inheritable on Windows.
+        #else
+            false, // On POSIX, we end up passing it to `posix_spawn_file_actions_adddup2()`, which doesn't care about inheritability.
+        #endif
+    };
+
     // A base class for files, pipes, etc.
     class BasicIoStream : public StoresErrorMessage
     {
@@ -1368,6 +1438,56 @@ namespace em::Proc
             return a.state.handle <=> b.state.handle;
         }
 
+        // Can this handle be inherited by a subprocess?
+        // This is mainly for internal use. Prefer to set this directly when creating handles, all our functions should have parameters for that.
+        //
+        // Note that this can be racy if this was set to true and you change it to false, since while it was true, another thread could've created a subprocess that inherited this handle.
+        // Returns true on success, false on failure. On failure, resets this instance to null and stores the error on it, call `ErrorMessage()` to get it.
+        //
+        // In the underlying OS APIs, on Windows this defaults to false, an on POSIX to true. But we override those defaults everywhere.
+        bool SetInheritable(Inherit inheritable)
+        {
+            if (StoreErrorIfNull())
+                return false;
+
+            #if _WIN32
+
+            if (!SetHandleInformation(Handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT * bool(inheritable)))
+            {
+                *this = {error_message, std::string("`SetHandleInformation()` failed to change `HANDLE_FLAG_INHERIT`: ") + detail::WinApiErrorToString(GetLastError())};
+                return false;
+            }
+
+            return true;
+
+            #else
+            // Note `F_{GET,SET}FD`, as opposed to `F_{GET,SET}FL`, which is a different thing.
+
+            // Read existing flags.
+            int flags = fcntl(Handle(), F_GETFD);
+            if (flags == -1)
+            {
+                *this = {error_message, std::string("`fcntl(F_GETFD)` failed: ") + std::strerror(errno) + '.'};
+                return false;
+            }
+
+
+            if (bool(inheritable))
+                flags &= ~FD_CLOEXEC;
+            else
+                flags |= FD_CLOEXEC;
+
+            // Write flags.
+            if (fcntl(Handle(), F_SETFD, flags))
+            {
+                *this = {error_message, std::string("`fcntl(F_SETFD)` failed to change `FD_CLOEXEC`: ") + std::strerror(errno) + '.'};
+                return false;
+            }
+
+            return true;
+            #endif
+        }
+
       protected:
         bool CloseLow(bool store_error)
         {
@@ -1434,30 +1554,10 @@ namespace em::Proc
             if (!ok)
             {
                 auto error = GetLastError();
+                IoResult ret = detail::ReadWriteErrorToResult(Read, error);
 
-                if (error == ERROR_NO_DATA)
-                {
-                    // Specifically on write ends of pipes this means EOF. Why?!
-                    // This better not happen randomly on blocking read pipes. It shouldn't.
-                    return Read ? IoResult::retry_later : IoResult::end_of_stream;
-                }
-
-                // EOF or pipe disconnected?
-                if (
-                    // Mostly certain about this. But this should only happen on reads, since writes get `ERROR_NO_DATA`, which is handled above.
-                    error == ERROR_BROKEN_PIPE ||
-                    // Apparently this happens when the server side of the pipe (a concept from named pipes, idk which end is the server on anonymous pipes, Claude thinks it should be the read end)
-                    //   kicks the client from the pipe using `DisconnectNamedPipe()`, which keeps the server end alive and ready to accept more connections.
-                    // So for us this normally doesn't happen, but still nice to have it.
-                    // Also notably this discards the contents of the pipe buffer. Though a well-behaved server can use `FlushFileBuffers()` to wait until the buffer is empty and only then kick the client.
-                    // I'm not 100% sure if this should be `end_of_stream` or an error. I think `end_of_stream` is better.
-                    error == ERROR_PIPE_NOT_CONNECTED ||
-                    // This normally shouldn't happen, since EOFs seem to be reported by `ReadFile()` returning true (success) and setting `processed_size == 0`. Maybe can happen for async operations?
-                    error == ERROR_HANDLE_EOF
-                )
-                {
-                    return IoResult::end_of_stream;
-                }
+                if (ret != IoResult::error)
+                    return ret;
 
                 // Surely an error at this point.
                 *this = {error_message, std::string(Read ? "`ReadFile()` failed: " : "`WriteFile()` failed: ") + detail::WinApiErrorToString(error)};
@@ -1465,12 +1565,7 @@ namespace em::Proc
             }
             else if (processed_size == 0)
             {
-                // For reads, this is EOF.
-                // Yes, this is a bit weird, but this is how `ReadFile()` normally reports it, apparently.
-                // The WinAPI docs claim that `ok == true && processed_size == 0` can also happen on a read end of a pipe when the other end calls `WriteFile()` with length 0,
-                //   but LLM-assisted testing shows that it's only the case for message-mode pipes, not our regular byte-mode pipes (tried writing first and then reading, and tried blocking a read first, and then writing from another thread).
-                // For writes, this supposedly indicates the pipe buffer being full.
-                return Read ? IoResult::end_of_stream : IoResult::retry_later;
+                return detail::ReadWriteZeroBytesToResult(Read);
             }
 
             assert(std::size_t(processed_size) <= remaining_size);
@@ -1546,38 +1641,10 @@ namespace em::Proc
         }
     };
 
-    // Is an IO stream handle inheritable by child processes?
-    enum class Inherit : bool
-    {
-        // Never inherited. Must not be used as an IO stream redirection, nor passed to `MiscParams::inherit_handles`.
-        no = false,
-
-        // Inherited if used as an IO stream redirection, or if allowed by `MiscParams::inherit_handles`.
-        //
-        // Note that our default for inheriting handles differs from the default of the underlying OS APIs.
-        // Our `MiscParams::inherit_handles` is set to inherit nothing by default, while the underlying APIs (if you call them directly or with another library) default to inherit all handles that have this flag enabled.
-        always = true,
-
-        // Inherited if used as an IO stream redirection. Must not be passed to `MiscParams::inherit_handles`. Unspecified if this gets inherited with `all_handles` or not (see OS-specific value below).
-        as_stdio_stream =
-        #ifdef _WIN32
-            true, // Must be inheritable on Windows.
-        #else
-            false, // On POSIX, we end up passing it to `posix_spawn_file_actions_adddup2()`, which doesn't care about inheritability.
-        #endif
-    };
-
     // A base class for non-async IO streams.
     class BasicSyncIoStream : public BasicIoStream
     {
-      public:
         using BasicIoStream::BasicIoStream;
-
-        BasicSyncIoStream(BasicSyncIoStream &&) = default;
-        BasicSyncIoStream &operator=(BasicSyncIoStream &&) = default;
-
-        // Not protected, for the same reason as in `BasicIoStream`.
-        ~BasicSyncIoStream() = default;
 
       public:
         // NOTE: Don't call this on streams (including ends of pipes) that you'll pass to child processes. You should only call this on streams that you'll use yourself.
@@ -1671,56 +1738,6 @@ namespace em::Proc
 
             #endif
         }
-
-        // Can this handle be inherited by a subprocess?
-        // This is mainly for internal use. Prefer to set this directly when creating handles, all our functions should have parameters for that.
-        //
-        // Note that this can be racy if this was set to true and you change it to false, since while it was true, another thread could've created a subprocess that inherited this handle.
-        // Returns true on success, false on failure. On failure, resets this instance to null and stores the error on it, call `ErrorMessage()` to get it.
-        //
-        // In the underlying OS APIs, on Windows this defaults to false, an on POSIX to true. But we override those defaults everywhere.
-        bool SetInheritable(Inherit inheritable)
-        {
-            if (StoreErrorIfNull())
-                return false;
-
-            #if _WIN32
-
-            if (!SetHandleInformation(Handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT * bool(inheritable)))
-            {
-                *this = {error_message, std::string("`SetHandleInformation()` failed to change `HANDLE_FLAG_INHERIT`: ") + detail::WinApiErrorToString(GetLastError())};
-                return false;
-            }
-
-            return true;
-
-            #else
-            // Note `F_{GET,SET}FD`, as opposed to `F_{GET,SET}FL`, which is a different thing.
-
-            // Read existing flags.
-            int flags = fcntl(Handle(), F_GETFD);
-            if (flags == -1)
-            {
-                *this = {error_message, std::string("`fcntl(F_GETFD)` failed: ") + std::strerror(errno) + '.'};
-                return false;
-            }
-
-
-            if (bool(inheritable))
-                flags &= ~FD_CLOEXEC;
-            else
-                flags |= FD_CLOEXEC;
-
-            // Write flags.
-            if (fcntl(Handle(), F_SETFD, flags))
-            {
-                *this = {error_message, std::string("`fcntl(F_SETFD)` failed to change `FD_CLOEXEC`: ") + std::strerror(errno) + '.'};
-                return false;
-            }
-
-            return true;
-            #endif
-        }
     };
 
     // An input stream. Normally either the read end of a pipe, or a file opened for reading.
@@ -1774,17 +1791,23 @@ namespace em::Proc
         }
     };
 
-    // // A base class for async IO streams.
-    // class BasicAsyncIoStream : public BasicIoStream
-    // {
-    //     using BasicIoStream::BasicIoStream;
+    // A base class for async IO streams.
+    class BasicAsyncIoStream : public BasicIoStream
+    {
+        using BasicIoStream::BasicIoStream;
+    };
 
-    //     BasicAsyncIoStream(BasicAsyncIoStream &&) = default;
-    //     BasicAsyncIoStream &operator=(BasicAsyncIoStream &&) = default;
+    // Async input stream.
+    class AsyncInputStream : public BasicAsyncIoStream
+    {
+        using BasicAsyncIoStream::BasicAsyncIoStream;
+    };
 
-    //     // Not protected, for the same reason as in `BasicIoStream`.
-    //     ~BasicAsyncIoStream() = default;
-    // };
+    // Async output stream.
+    class AsyncOutputStream : public BasicAsyncIoStream
+    {
+        using BasicAsyncIoStream::BasicAsyncIoStream;
+    };
 
     namespace detail
     {
@@ -1926,22 +1949,31 @@ namespace em::Proc
     // Clones a stream, by cloning the underlying handle.
     // Primarily for internal use, provided here as a courtesy. You shouldn't need this.
     // Returns true on success. On failure writes an error message to `to`. Either way, the existing contents of `to` are destroyed.
-    // If `from` is null, sets `to` to null as well. That's no an error.
-    // One notable use of this is that on Windows, we set the "inheritable" flag for the copy even if the source doesn't have it.
+    // If `from` is null, sets `to` to null as well. That's not an error.
+    // One notable use of this is that on Windows, we use it to set the "inheritable" flag for the copy even if the source doesn't have it.
+    // Note that we don't allow cloning async handles here (because on Windows, the IOCP attachment is a property of the underlying object,
+    //   and not of a specific handle to it, and we don't want anyone to touch our streams while they're attached to an `AsyncManager`).
     template <SyncIoStreamType T>
     bool CloneStream(const T &from, T &to, Inherit inheritable)
     {
         return detail::CloneStreamLow(from, to, inheritable);
     }
 
+
+    using MaybeAsyncInputStreamRef = std::variant<std::reference_wrapper<InputStream>, std::reference_wrapper<AsyncInputStream>>;
+    using MaybeAsyncOutputStreamRef = std::variant<std::reference_wrapper<OutputStream>, std::reference_wrapper<AsyncOutputStream>>;
+
     // Creates a pipe, assigning the two ends to `write` and `read`, which should be initially empty. If they aren't empty, their existing values are discarded.
     // On success, returns true and makes both `write` and `read` non-null.
     // On failure, returns false, makes both `write` and `read` null, and stores the error message in both `write` and `read`.
-    inline bool MakePipe(OutputStream &write, InputStream &read, Inherit write_inheritable, Inherit read_inheritable)
+    inline bool MakePipe(MaybeAsyncOutputStreamRef write, MaybeAsyncInputStreamRef read, Inherit write_inheritable, Inherit read_inheritable)
     {
+        BasicIoStream &write_base = std::visit([](BasicIoStream &elem) -> auto & {return elem;}, write);
+        BasicIoStream &read_base = std::visit([](BasicIoStream &elem) -> auto & {return elem;}, read);
+
         // Firstly, destroy existing handles, if any.
-        read = {};
-        write = {};
+        read_base = {};
+        write_base = {};
 
         #ifdef _WIN32
         BasicIoStream::handle_t read_handle = BasicIoStream::invalid_handle;
@@ -1957,14 +1989,14 @@ namespace em::Proc
         if (CreatePipe(&read_handle, &write_handle, bool(read_inheritable) && bool(write_inheritable) ? &attrs : nullptr, 0)) // `0` is the buffer size. Passing zero leaves it defaulted.
         {
             // Success.
-            read = {take_ownership, read_handle};
-            write = {take_ownership, write_handle};
+            read_base = {take_ownership, read_handle};
+            write_base = {take_ownership, write_handle};
         }
         else
         {
             // Failure.
-            read = {error_message, detail::WinApiErrorToString(GetLastError())};
-            write = {error_message, read.ErrorMessage()};
+            read_base = {error_message, detail::WinApiErrorToString(GetLastError())};
+            write_base = {error_message, read_base.ErrorMessage()};
             return false;
         }
 
@@ -2046,22 +2078,22 @@ namespace em::Proc
 
                 if (bool(read_inheritable))
                 {
-                    read.SetInheritable(Inherit::always);
-                    if (read.HasError())
+                    read_base.SetInheritable(Inherit::always);
+                    if (read_base.HasError())
                     {
                         // Copy the error message to the other handle.
-                        write = {error_message, read.ErrorMessage()};
+                        write_base = {error_message, read_base.ErrorMessage()};
                         return false;
                     }
                 }
 
                 if (bool(write_inheritable))
                 {
-                    write.SetInheritable(Inherit::always);
-                    if (write.HasError())
+                    write_base.SetInheritable(Inherit::always);
+                    if (write_base.HasError())
                     {
                         // Copy the error message to the other handle.
-                        read = {error_message, write.ErrorMessage()};
+                        read_base = {error_message, write_base.ErrorMessage()};
                         return false;
                     }
                 }
@@ -2181,7 +2213,12 @@ namespace em::Proc
     }
 
 
-    using IoStreamRefVar = std::variant<std::reference_wrapper<InputStream>, std::reference_wrapper<OutputStream>>;
+    using OpenFileRef = std::variant<
+        std::reference_wrapper<InputStream>,
+        std::reference_wrapper<OutputStream>,
+        std::reference_wrapper<AsyncInputStream>,
+        std::reference_wrapper<AsyncOutputStream>
+    >;
 
     // This is a low-level function combining the effects of `OpenInputFile()` and `OpenOutputFile()`. Prefer one of those, and see them for more information.
     // Opens a file and assigns it to `target`. `target` should initially be empty. If it isn't, its existing value is discarded.
@@ -2190,7 +2227,7 @@ namespace em::Proc
     // For input streams, it's also an error to pass `existing != keep`.
     // NOTE: `allow_creating` doesn't have a default value here, since input streams are required to pass false, while output streams will usually pass true.
     //   This is also why it's placed before other parameters with default arguments.
-    inline bool OpenFile(IoStreamRefVar target, NativeCStringViewParam filename, Inherit inheritable, bool allow_creating, ExistingFile existing = ExistingFile::overwrite, OutputFileFlags flags = {})
+    inline bool OpenFile(OpenFileRef target, NativeCStringViewParam filename, Inherit inheritable, bool allow_creating, ExistingFile existing = ExistingFile::overwrite, OutputFileFlags flags = {})
     {
         BasicIoStream &target_base = std::visit([](auto &elem) -> BasicIoStream & {return elem;}, target);
 
@@ -2207,31 +2244,33 @@ namespace em::Proc
             return false;
         }
 
+        bool is_output = false;
+        bool is_async = false;
+        std::visit(detail::Overload{
+            [&](const std::reference_wrapper<InputStream      > &) {                                  },
+            [&](const std::reference_wrapper<OutputStream     > &) {is_output = true;                 },
+            [&](const std::reference_wrapper<AsyncInputStream > &) {                  is_async = true;},
+            [&](const std::reference_wrapper<AsyncOutputStream> &) {is_output = true; is_async = true;},
+        }, target);
+
         // Perform stream-type-specific validation on the parameters.
-        if (!std::visit(detail::Overload{
-            [&](const std::reference_wrapper<InputStream> &elem)
-            {
-                // Input streams only allow one specific set of parameters.
-                if (allow_creating || existing != ExistingFile::keep || flags != OutputFileFlags{})
-                {
-                    elem.get() = {error_message, "Input files require `allow_creating == false && existing == keep && flags == 0`."};
-                    return false;
-                }
-                return true;
-            },
-            [&](const std::reference_wrapper<OutputStream> &elem)
-            {
-                // This specific combination would never allow the file to be opened, so we error on it ourselves.
-                if (!allow_creating && existing == ExistingFile::error)
-                {
-                    elem.get() = {error_message, "Illegal mode combination for a file: `allow_creating == false && existing == error`."};
-                    return false;
-                }
-                return true;
-            },
-        }, target))
+        if (is_output)
         {
-            return false;
+            // This specific combination would never allow the file to be opened, so we error on it ourselves.
+            if (!allow_creating && existing == ExistingFile::error)
+            {
+                target_base = {error_message, "Illegal mode combination for a file: `allow_creating == false && existing == error`."};
+                return false;
+            }
+        }
+        else
+        {
+            // Input streams only allow one specific set of parameters.
+            if (allow_creating || existing != ExistingFile::keep || flags != OutputFileFlags{})
+            {
+                target_base = {error_message, "Input files require `allow_creating == false && existing == keep && flags == 0`."};
+                return false;
+            }
         }
 
         #ifdef _WIN32
@@ -2256,24 +2295,22 @@ namespace em::Proc
         HANDLE handle = CreateFileW(
             filename.GetPointer(),
             // Access mode.
-            std::visit(detail::Overload{
-                // Those are a bit moot. For reads and non-append writes we could alternatively use `GENERIC_READ` and `GENERIC_WRITE`,
-                //   but it's unclear to me what's the append equivalent of `GENERIC_WRITE`. Since apparently `GENERIC_WRITE` is a lone bit (as opposed to a mask including `FILE_WRITE_DATA`),
-                //   I can't just modify one bit in it. I could go to the docs and find what `GENERIC_WRITE` resolves to and paste that here, but eh.
-                //   I don't think we need those extra permissions for anything anyway (at least if Claude is to be trusted, and it's not like we're doing anything advanced with the files).
-                [](const InputStream &) -> DWORD {return FILE_READ_DATA;},
-                [&](const OutputStream &) -> DWORD {return bool(flags & OutputFileFlags::no_append) ? FILE_WRITE_DATA : FILE_APPEND_DATA;},
-            }, target),
+            // Those are a bit moot. For reads and non-append writes we could alternatively use `GENERIC_READ` and `GENERIC_WRITE`,
+            //   but it's unclear to me what's the append equivalent of `GENERIC_WRITE`. Since apparently `GENERIC_WRITE` is a lone bit (as opposed to a mask including `FILE_WRITE_DATA`),
+            //   I can't just modify one bit in it. I could go to the docs and find what `GENERIC_WRITE` resolves to and paste that here, but eh.
+            //   I don't think we need those extra permissions for anything anyway (at least if Claude is to be trusted, and it's not like we're doing anything advanced with the files).
+            is_output
+                ? (bool(flags & OutputFileFlags::no_append) ? FILE_WRITE_DATA : FILE_APPEND_DATA)
+                : FILE_READ_DATA,
             // What shared access to the same file to allow.
-            std::visit(detail::Overload{
-                [](const InputStream &) -> DWORD {return FILE_SHARE_READ;}, // Others can also read. Should we also allow writes here? Probably not.
-                [&](const OutputStream &) -> DWORD {return bool(flags & OutputFileFlags::no_append) ? 0 : FILE_SHARE_WRITE;}, // If we're appending, I guess allow concurrent writes to also append?
-            }, target),
+            is_output
+                ? (bool(flags & OutputFileFlags::no_append) ? 0 : FILE_SHARE_WRITE) // If we're appending, I guess allow concurrent writes to also append?
+                : FILE_SHARE_READ, // Others can also read. Should we also allow writes here? Probably not.
             bool(inheritable) ? &sec_attrs : nullptr,
             allow_creating
                 ? (existing == ExistingFile::keep ? OPEN_ALWAYS : existing == ExistingFile::error ? CREATE_NEW : CREATE_ALWAYS)
                 : (existing == ExistingFile::keep ? OPEN_EXISTING : TRUNCATE_EXISTING),
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | (is_async ? FILE_FLAG_OVERLAPPED : 0),
             nullptr
         );
 
@@ -2333,6 +2370,12 @@ namespace em::Proc
         OpenFile(ret, std::move(filename), inheritable, false, ExistingFile::keep);
         return ret;
     }
+    [[nodiscard]] inline AsyncInputStream OpenAsyncInputFile(NativeCStringViewParam filename, Inherit inheritable)
+    {
+        AsyncInputStream ret;
+        OpenFile(ret, std::move(filename), inheritable, false, ExistingFile::keep);
+        return ret;
+    }
 
     // Opens a file for writing. Returns a null instance with an error stored in it on failure, call `.ErrorMessage()` for details.
     // Note that this function isn't very useful for redirecting process output, since that API also accepts a path direclty, and that's more optimal. This function exists only for completeness.
@@ -2349,6 +2392,18 @@ namespace em::Proc
     [[nodiscard]] inline OutputStream OpenOutputFile(const OutputFileDesc &desc, Inherit inheritable)
     {
         OutputStream ret;
+        OpenFile(ret, std::move(desc.filename), inheritable, desc.allow_creating, desc.existing, desc.flags);
+        return ret;
+    }
+    [[nodiscard]] inline AsyncOutputStream OpenAsyncOutputFile(NativeCStringViewParam filename, Inherit inheritable, ExistingFile existing = ExistingFile::overwrite, bool allow_creating = true, OutputFileFlags flags = {})
+    {
+        AsyncOutputStream ret;
+        OpenFile(ret, std::move(filename), inheritable, allow_creating, existing, flags);
+        return ret;
+    }
+    [[nodiscard]] inline AsyncOutputStream OpenAsyncOutputFile(const OutputFileDesc &desc, Inherit inheritable)
+    {
+        AsyncOutputStream ret;
         OpenFile(ret, std::move(desc.filename), inheritable, desc.allow_creating, desc.existing, desc.flags);
         return ret;
     }
@@ -5614,6 +5669,614 @@ namespace em::Proc
             #endif
 
             std::optional<Proc::ExitReason> exit_reason;
+        };
+        State state;
+    };
+
+    // When you add an IO stream to `AsyncManager`, you get this key in return, that can then be used to manipulate the stream inside of `AsyncManager`.
+    // Active (delayed) async operations are also identified by those keys. There can be at most one per stream.
+    struct AsyncKey
+    {
+        [[nodiscard]] constexpr AsyncKey() {}
+
+        // Returns false if this is a default-constructed instance.
+        [[nodiscard]] explicit operator bool() const
+        {
+            return raw_value != std::uintptr_t(-1);
+        }
+
+        // An index value. Those are always less than `AsyncManager::Capacity()`, so you can use them to index into your own arrays.
+        [[nodiscard]] std::size_t GetIndex() const
+        {
+            assert(*this);
+            return raw_value & raw_value_index_mask;
+        }
+
+        // Mainly for internal use.
+        // This many higher bits in `raw_value` store the generation counter, while the rest are the index.
+        // We could use an arbitrary number of bits for it, but it's nicer when it matches a specific type.
+        using GenerationCounterType = std::uint16_t;
+
+        // Mainly for internal use. The generation counter corresponding to this index.
+        [[nodiscard]] GenerationCounterType GetGeneration() const
+        {
+            assert(*this);
+            return GenerationCounterType(raw_value >> raw_value_generation_counter_offset);
+        }
+
+
+        // Accessing this directly isn't useful. We do it for internal purposes.
+        // The size of this on Windows is made to match the size of the argument `CompletionKey` of `CreateIoCompletionPort()`.
+        // It's not strictly necessary. We could smuggle more data by placing it next to the `OVERLAPPED` struct and doing some pointer arithmetic,
+        //   but passing it through `CompletionKey` is a tiny bit easier.
+        // And on POSIX, we just use the same type for consistency with Windows.
+        std::uintptr_t raw_value = std::uintptr_t(-1);
+
+        // Mainly for internal use. How many bits in `raw_value` to skip to get to the generation counter.
+        static constexpr std::uintptr_t raw_value_generation_counter_offset = (sizeof raw_value - sizeof(GenerationCounterType)) * 8;
+        // Mainly for internal use. The mask of the generation counter. This fills some
+        static constexpr std::uintptr_t raw_value_generation_counter_mask = -(std::uintptr_t(1) << raw_value_generation_counter_offset);
+        // Mainly for internal use. If this bit is set, this is a free slot.
+        // This should never appear in `AsyncKey`s returned to the user.
+        static constexpr std::uintptr_t raw_value_free_slot_bit = std::uintptr_t(1) << (raw_value_generation_counter_offset - 1);
+        // Mainly for internal use. If this bit is set, we think an async operation on this stream is in progress.
+        // This can get stale and remain true after the operation finishes, until we check for it.
+        // This should never appear in `AsyncKey`s returned to the user.
+        static constexpr std::uintptr_t raw_value_active_async_op_bit = std::uintptr_t(1) << (raw_value_generation_counter_offset - 2);
+        // Mainly for internal use. The mask for bits that represent the index (this excludes the generation counter and the free slot bit).
+        static constexpr std::uintptr_t raw_value_index_mask = raw_value_active_async_op_bit - 1;
+
+        #ifdef _WIN32
+        // Mainly for internal use. This is used in IOCP completion keys. Those don't use any of the bits above (only the index and
+        //   the generation counter), so we're free to reuse one of the status bits for this.
+        // If set, indicates that this is a read operation, as opposed to a write one. We need this
+        static constexpr std::uintptr_t raw_value_iocp_read_op_bit_win = raw_value_free_slot_bit;
+        #endif
+
+        // Check that all the masks/bits for `raw_value` above are sane (not overlapping). This is a best effort check.
+        static_assert(
+            (
+                raw_value_generation_counter_mask ^
+                raw_value_free_slot_bit ^
+                raw_value_active_async_op_bit ^
+                raw_value_index_mask
+            )
+            == std::size_t(-1)
+        );
+    };
+
+    // A single event received from `AsyncManager`. See `AsyncManager::GetSingleEvent()` for a more detailed explanation.
+    struct AsyncResult
+    {
+        AsyncKey key;
+        IoResult result = IoResult::error;
+        const BasicAsyncIoStream *stream = nullptr;
+        std::size_t num_bytes = 0;
+
+        [[nodiscard]] explicit operator bool() const {return bool(stream);}
+    };
+
+    class AsyncManager : public StoresErrorMessage
+    {
+
+      public:
+        AsyncManager() {}
+
+        using StoresErrorMessage::StoresErrorMessage;
+
+        [[nodiscard]] AsyncManager(AsyncManager &&other) noexcept
+            : StoresErrorMessage(std::move(other)),
+            state(std::move(other.state))
+        {
+            other.state = {};
+        }
+
+        AsyncManager &operator=(AsyncManager other) noexcept
+        {
+            std::swap(static_cast<StoresErrorMessage &>(*this), static_cast<StoresErrorMessage &>(other));
+            std::swap(state, other.state);
+            return *this;
+        }
+
+        ~AsyncManager()
+        {
+            if (state.iocp_handle)
+            {
+                // Send cancellation events to streams that have async operations in progress.
+                // Also detect streams that have already finished their async operations, but we haven't consumed their events yet, so we can skip them.
+                for (Slot &slot : state.slots)
+                {
+                    if (!(slot.key.raw_value & AsyncKey::raw_value_active_async_op_bit))
+                        continue; // Certainly no async operation in progress, skip.
+
+                    if (!slot.IsAsyncOperationTrulyInProgress_Win())
+                    {
+                        // The operation has already finished, skip.
+                        // Normally this bit is supposed to stay until the event is consumed, but here I'm removing it for the next loop, see below.
+                        slot.key.raw_value &= ~AsyncKey::raw_value_active_async_op_bit;
+                        continue;
+                    }
+
+                    slot.SendCancellation_Win();
+                }
+
+                // Block until the streams finish their async operations.
+                for (Slot &slot : state.slots)
+                {
+                    if (!(slot.key.raw_value & AsyncKey::raw_value_active_async_op_bit))
+                        continue; // No async operation in progress, skip. Note that we can update this bit in the loop above.
+
+                    slot.BlockUntilFinished_Win();
+                }
+
+                // Nuke the slots with their streams.
+                // This could probably be done after destroying the IOCP, but this feels better.
+                state.slots = std::vector<Slot>{};
+
+                // Finally, close the IOCP handle.
+                [[maybe_unused]] bool ok = CloseHandle(state.iocp_handle);
+                assert(ok);
+            }
+        }
+
+        // Inserts (moves) a new stream into the manager. You get back a key describing the stream.
+        // On failure returns a falsy instance, consult `manager.ErrorMessage()` for the error message.
+        // You can use `key.GetIndex()` to index into your own array of metadata for the streams,
+        //   the size of which should be at at least `manager.Capacity()`.
+        // Note! Do not try to clone those streams and insert copies. The effects are unspecified. (E.g. on Windows,
+        //   if one copy is attached to an IOCP, the operations on the other copy are reported to that IOCP, because what's attached is
+        //   the underlying object and not one of the handles to it.)
+        [[nodiscard]] AsyncKey Add(BasicAsyncIoStream &&stream)
+        {
+            // Do nothing if the manager itself is in an error state.
+            if (HasError())
+                return {};
+
+            // Check inserted stream for errors.
+            if (stream.HasError())
+            {
+                // For this class we don't overwrite `*this` on failure. Destroying the old instance involves a bunch of WinAPI calls,
+                //   feels wrong to force that on error.
+                error_string = "Bad stream inserted: " + stream.ErrorMessage();
+                return {};
+            }
+
+            // Check inserted stream for being null.
+            if (!stream)
+            {
+                error_string = "Null stream inserted.";
+                return {};
+            }
+
+            // Find a free slot or create a new one. Also determine the key.
+            AsyncKey ret_key; // Note that `raw_value` defaults to
+            Slot *slot = nullptr;
+            if (state.free_slot_index != AsyncKey::raw_value_index_mask)
+            {
+                // We have a free slot.
+
+                slot = &state.slots[state.free_slot_index];
+
+                // Assert that the slot has the free bit set.
+                assert(slot->key.raw_value & AsyncKey::raw_value_free_slot_bit);
+
+                // Remove the free slot bit.
+                slot->key.raw_value &= ~AsyncKey::raw_value_free_slot_bit;
+
+                // Assemble the resulting key.
+                ret_key.raw_value = state.free_slot_index;
+                ret_key.raw_value |= slot->key.raw_value & AsyncKey::raw_value_generation_counter_mask;
+
+                // Update the free list.
+                state.free_slot_index = slot->key.raw_value & AsyncKey::raw_value_index_mask;
+                #ifdef _WIN32
+                // Zero the index in the slot. We only need to preserve the generation counter.
+                slot->key.raw_value &= ~AsyncKey::raw_value_index_mask;
+                #else
+                #error need dense index here
+                #endif
+            }
+            else
+            {
+                // We have no free slots, need a new one.
+
+                // The bits outside of the index are left zeroed: free slot bit is false, and the generation is zero.
+                ret_key.raw_value = state.slots.size();
+                if (ret_key.raw_value & ~AsyncKey::raw_value_index_mask)
+                {
+                    // How did you get an index so large?
+                    assert(false);
+                    error_string = "Too many streams inserted into an async manager.";
+                    return {};
+                }
+
+                slot = &state.slots.emplace_back();
+                #ifdef _WIN32
+                // Here we only store the generation counter, which is zero. Not storing any index.
+                slot->key.raw_value = 0;
+                #else
+                #error need dense index here
+                #endif
+
+                // This can't really be lazy. We'll need it to exist on the first read/write operation, even if it ends up not being delayed.
+                // So no point in being lazy with this.
+                slot->stable = std::make_unique<Slot::Stable>();
+            }
+
+            // Save the stream.
+            slot->stable->stream = std::move(stream);
+
+            // Create the IOCP on the first stream insertion.
+            // We could do something clever here and merge the branches, but it's easier not to.
+            if (!state.iocp_handle)
+            {
+                // Apparently the number of threads controls how many threads can poll the IOCP for completed tasks.
+                // It's not entirely clear from the docs, but apparently the first poll attaches the thread to the IOCP,
+                //   so other threads then can't poll it, even if the original thread is not actively doing it right now.
+                state.iocp_handle = CreateIoCompletionPort(slot->stable->stream.Handle(), nullptr, ret_key.raw_value, /*max num threads:*/1);
+
+                // Returns null on failure, not `INVALID_HANDLE_VALUE`.
+                if (!state.iocp_handle)
+                {
+                    assert(false);
+                    error_string = "`CreateIoCompletionPort()` failed to create IOCP: " + detail::WinApiErrorToString(GetLastError());
+                    return {};
+                }
+            }
+            else
+            {
+                // `NumberOfConcurrentThreads` (I'm passing `0` here) should be ignored here, since we passed a non-null `ExistingCompletionPort`.
+                HANDLE result = CreateIoCompletionPort(slot->stable->stream.Handle(), state.iocp_handle, ret_key.raw_value, 0);
+
+                if (!result)
+                {
+                    assert(false);
+                    error_string = "`CreateIoCompletionPort()` failed to add handle to an existing IOCP: " + detail::WinApiErrorToString(GetLastError());
+                    return {};
+                }
+
+                assert(result == state.iocp_handle);
+            }
+
+            // Check that neither the returned key nor `slot->key` have any weird bits set.
+            assert(!((slot->key.raw_value | ret_key.raw_value) & (AsyncKey::raw_value_free_slot_bit | AsyncKey::raw_value_active_async_op_bit)));
+            return ret_key;
+        }
+
+        // Removes the stream from the manager. This destroys the stream.
+        // May block to gracefully stop the active async operation on the stream.
+        // Returns false if the key is invalid, then does nothing.
+        bool Remove(AsyncKey key)
+        {
+            Slot *slot = GetSlotByKey(key);
+            if (!slot)
+                return false;
+
+            // Stop the active async operation.
+            // Only necessasry on Windows.
+            #ifdef _WIN32
+            if (slot->IsAsyncOperationTrulyInProgress_Win())
+            {
+                slot->SendCancellation_Win();
+                slot->BlockUntilFinished_Win();
+            }
+            #endif
+
+            // Increment generation counter. I decided to do it on removal only, and not on insertion. This nicely makes 0 the initial generation.
+            slot->key.raw_value += std::uintptr_t(1) << AsyncKey::raw_value_generation_counter_offset;
+
+            // Mark as not having async operation in progress.
+            // The cancellation above on Windows doesn't reset this. And we need this on POSIX anyway.
+            slot->key.raw_value &= ~AsyncKey::raw_value_active_async_op_bit;
+
+            // Mark as free.
+            slot->key.raw_value |= AsyncKey::raw_value_free_slot_bit;
+
+            // Add to the free list.
+            #ifdef _WIN32
+            // On Windows, the index bits in non-empty slots are always zero.
+            assert(!(slot->key.raw_value & AsyncKey::raw_value_index_mask));
+            #else
+            // Zero the index bits.
+            slot->key.raw_value &= ~AsyncKey::raw_value_index_mask;
+            #endif
+            // `free_slot_index` should only contain the index.
+            assert(!(state.free_slot_index & ~AsyncKey::raw_value_index_mask));
+            slot->key.raw_value |= state.free_slot_index;
+
+            state.free_slot_index = key.raw_value & AsyncKey::raw_value_index_mask;
+
+            return true;
+        }
+
+        // Returns the stored stream with this key, or null if the key is invalid.
+        [[nodiscard]] const BasicAsyncIoStream *GetStream(AsyncKey key) const
+        {
+            if (auto opt = GetSlotByKey(key))
+                return &opt->stable->stream;
+            else
+                return nullptr;
+        }
+
+        // Returns true if an async operation is currently in progress for this key.
+        // If the key is invalid, returns false and writes true to `*out_invalid_key`. Otherwise writes false to it.
+        // This value doesn't update to false it real time. It only becomes false when you receive the corresponding event.
+        [[nodiscard]] bool IsAsyncOperationInProgress(AsyncKey key, bool *out_invalid_key = nullptr) const
+        {
+            auto opt = GetSlotByKey(key);
+            if (out_invalid_key)
+                *out_invalid_key = !opt;
+            return opt && opt->key.raw_value & AsyncKey::raw_value_active_async_op_bit;
+        }
+
+        // The current capacity for the number of attached streams. This grows automatically.
+        // Never shrinks.
+        // The `AsyncKey::GetIndex()` values are always less than this.
+        [[nodiscard]] std::size_t Capacity() const
+        {
+            // Sic, we use the size. This gives the user a more correct smaller number,
+            //   so if they allocate a custom array, they don't allocate more entries than necessary.
+            return state.slots.size();
+        }
+
+        // Tries to get a single async event.
+        // `wait_ms` is how long to wait, possibly `0` to check immediately and don't wait. Pass `-1` to wait infinitely.
+        // If the return value is falsey, then either there is no event, or the `AsyncManager` has errored. Call `manager.HasError()` to check,
+        //   and if that returns true, call `manager.ErrorMessage()` for details.
+        // If the return value is truthy, you got an event. Check `ret.result` in the return value.
+        // If it's `error`, then consult `ret.stream.ErrorMessage()`.
+        // If it's `ok`, then `ret.num_bytes` is how many bytes were read or written (if you passed a non-zero `pos` to the read or write call,
+        //   you need to do `pos += ret.num_bytes` rather than `pos = ret.num_bytes`).
+        // Or if it's something else, handle that accordingly.
+        // If it's `error` or `end_of_stream`, you probably want to call `manager.Remove(result.key)` and not continue to use the stream.
+        // `ret.stream` is purely for convenience, you can get the same stream from `manager.GetStream(ret.key)`.
+        [[nodiscard]] AsyncResult GetSingleEvent(int wait_ms)
+        {
+            AsyncResult ret;
+
+            if (HasError())
+                return ret;
+
+            if (!state.iocp_handle)
+                return ret; // No handles are attached, nothing to do. This is not an error.
+
+            DWORD num_bytes_transferred = 0;
+            ULONG_PTR completion_key = 0;
+            OVERLAPPED *ovl = nullptr;
+
+            bool ok = GetQueuedCompletionStatus(state.iocp_handle, &num_bytes_transferred, &completion_key, &ovl, wait_ms < 0 ? INFINITE : DWORD(wait_ms));
+            DWORD error = 0;
+            if (!ok)
+                error = GetLastError();
+
+            // Either no events, or an IOCP error.
+            if (!ok && !ovl)
+            {
+                if (error != WAIT_TIMEOUT)
+                    error_string = "`GetQueuedCompletionStatus()` failed: " + detail::WinApiErrorToString(error);
+                return ret;
+            }
+
+            // We have a valid event. Begin assembling the result struct:
+
+            // Assert that the reported key doesn't have any weird bits set.
+            assert(!(completion_key & ~(AsyncKey::raw_value_generation_counter_mask | AsyncKey::raw_value_index_mask | AsyncKey::raw_value_iocp_read_op_bit_win)));
+
+            // Is this a read operation?
+            const bool is_read = completion_key & AsyncKey::raw_value_iocp_read_op_bit_win;
+            completion_key &= ~AsyncKey::raw_value_iocp_read_op_bit_win;
+
+            // Key.
+            ret.key.raw_value = completion_key;
+
+            // Stream.
+            ret.stream = reinterpret_cast<decltype(Slot::Stable::stream) *>(reinterpret_cast<unsigned char *>(ovl) - offsetof(Slot::Stable, ovl) + offsetof(Slot::Stable, stream));
+
+            // IO error.
+            if (!ok)
+            {
+                assert(num_bytes_transferred == 0);
+                ret.result = detail::ReadWriteErrorToResult(is_read, error);
+                return ret;
+            }
+
+            // No bytes transferred.
+            if (num_bytes_transferred == 0)
+            {
+                ret.result = detail::ReadWriteZeroBytesToResult(is_read);
+                return ret;
+            }
+
+            ret.result = IoResult::ok;
+            ret.num_bytes = num_bytes_transferred;
+
+            return ret;
+        }
+
+        class EventRange
+        {
+          public:
+            class Iterator
+            {
+              public:
+                using value_type = AsyncResult;
+                using difference_type = std::ptrdiff_t;
+
+                // Have to specify this manually, since the default deduction makes this a forward iterator, which isn't the right category.
+                using iterator_category = std::input_iterator_tag;
+
+                constexpr Iterator() {}
+
+                [[nodiscard]] const AsyncResult &operator*() const
+                {
+                    return result;
+                }
+
+                Iterator &operator++()
+                {
+                    // When not in blocking mode, events after the first one always use 0 duration.
+                    result = manager->GetSingleEvent(blocking ? -1 : 0);
+                    return *this;
+                }
+
+                Iterator operator++(int)
+                {
+                    Iterator ret;
+                    ++*this;
+                    return ret;
+                }
+
+                [[nodiscard]] friend bool operator==(const Iterator &a, const Iterator &b)
+                {
+                    return bool(a.result) == bool(b.result);
+                }
+
+              private:
+                Iterator(AsyncManager &manager, int wait_ms)
+                    : manager(&manager),
+                    blocking(wait_ms < 0),
+                    result(manager.GetSingleEvent(wait_ms))
+                {}
+
+                AsyncManager *manager = nullptr;
+                bool blocking = false;
+                AsyncResult result;
+
+                friend EventRange;
+            };
+
+            [[nodiscard]] Iterator begin() const {return Iterator(*manager, wait_ms);}
+            [[nodiscard]] Iterator end() const {return {};}
+
+          private:
+            EventRange(AsyncManager &manager, int wait_ms) : manager(&manager), wait_ms(wait_ms) {}
+
+            AsyncManager *manager = nullptr;
+            int wait_ms = 0;
+
+            friend AsyncManager;
+        };
+
+        // Returns a range that calls `GetSingleEvent()`.
+        // If `wait_ms` is negative (meaning block infinitely), then
+        [[nodiscard]] EventRange GetEvents(int wait_ms)
+        {
+            return EventRange(*this, wait_ms);
+        }
+
+      private:
+        struct Slot
+        {
+            struct Stable
+            {
+                OVERLAPPED ovl{};
+                BasicAsyncIoStream stream;
+            };
+
+            std::unique_ptr<Stable> stable;
+
+            // When the slot is filled, we ignore the index in this on Windows. And on POSIX it's a dense index.
+            // Either way we do store the generation counter in here, and some extra bits.
+            // When it's not filled, we use the index number for a free list. And also set a "slot is free" bit.
+            AsyncKey key;
+
+            #ifdef _WIN32
+            // Returns true if async operation currently runs on this slot. Unlike `IsAsyncOperationInProgress()`,
+            //   this should update in real time.
+            [[nodiscard]] bool IsAsyncOperationTrulyInProgress_Win() const
+            {
+                if (!(key.raw_value & AsyncKey::raw_value_active_async_op_bit))
+                    return false;
+
+                // This is basically what `HasOverlappedIoCompleted()` macro expands to, but using `std::atomic_ref` acquire load,
+                //   instead of a data-racy regular load.
+                // And this is also inverted compared to the macro, of course.
+                return DWORD(std::atomic_ref<decltype(stable->ovl.Internal)>(stable->ovl.Internal).load(std::memory_order_acquire)) == STATUS_PENDING;
+            }
+
+            // Send cancellation request to this stream. Does nothing if no operation is in progress.
+            // You can check `IsAsyncOperationTrulyInProgress_Win()` before calling this as an optimization.
+            // Not doing it inside this function, because you can share this check between this function and `BlockUntilFinished_Win()`.
+            void SendCancellation_Win()
+            {
+                if (!(key.raw_value & AsyncKey::raw_value_active_async_op_bit))
+                    return; // No operation in progress.
+
+                // Not checking `IsAsyncOperationTrulyInProgress_Win()`. See the comment on this function.
+
+                [[maybe_unused]] bool ok = CancelIoEx(stable->stream.Handle(), &stable->ovl);
+                assert(ok);
+            }
+
+            // Blocks until the async operation on this stream (if any) finishes.
+            // You may want to call `SendCancellation_Win()` before this, and wrap both in a `IsAsyncOperationTrulyInProgress_Win()` check.
+            // This doesn't update the status bits in the slot's `key`.
+            void BlockUntilFinished_Win()
+            {
+                // The output parameter is apparently not optional, so need a dummy variable.
+                DWORD num_bytes_transferred = 0;
+
+                // Apparently `GetOverlappedResult()` doesn't distinguish between own errors and the underlying IO errors.
+                // So if it returns false, we need to check with `IsAsyncOperationTrulyInProgress_Win()`
+                //   that the underlying operation has actually completed.
+                bool ok = GetOverlappedResult(stable->stream.Handle(), &stable->ovl, &num_bytes_transferred, /*blocking wait:*/true);
+
+                if (!ok && IsAsyncOperationTrulyInProgress_Win())
+                {
+                    assert(false); // Why did `GetOverlappedResult()` not stop the async operation?
+
+                    // I think we can't just do nothing, since the `OVERLAPPED` can be still modified from another thread.
+                    // Wait for it to get unstuck.
+                    // In theory, only the latest (successful) `IsAsyncOperationTrulyInProgress_Win()` needs to be an acquire load,
+                    //   but there's little point in juggling the memory orders here.
+                    do
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    while (IsAsyncOperationTrulyInProgress_Win());
+                }
+            }
+            #endif
+        };
+
+        // Returns null if the key is invalid.
+        [[nodiscard]] Slot *GetSlotByKey(AsyncKey key)
+        {
+            std::size_t i = key.GetIndex();
+            if (i >= state.slots.size())
+                return nullptr; // Index out of range.
+
+            Slot &slot = state.slots[i];
+
+            if (slot.key.raw_value & AsyncKey::raw_value_free_slot_bit)
+                return nullptr; // The slot is free.
+
+            if (
+                (slot.key.raw_value & AsyncKey::raw_value_generation_counter_mask) !=
+                (key.raw_value & AsyncKey::raw_value_generation_counter_mask)
+            )
+            {
+                return nullptr; // Generation counter mismatch.
+            }
+
+            return &slot;
+        }
+        [[nodiscard]] const Slot *GetSlotByKey(AsyncKey key) const
+        {
+            return const_cast<AsyncManager &>(*this).GetSlotByKey(key);
+        }
+
+        struct State
+        {
+            std::vector<Slot> slots;
+
+            // The index of one of free slots in `slots`, or `AsyncKey::raw_value_index_mask` (all ones in the index bits) if
+            //   all slots are filled (then we'll grow `slots` to add more free slots).
+            // When this is not `raw_value_index_mask`, there's a free list of slots involved (using the index bits in slots,
+            //   with the last one in the chain having those bits set to all ones, i.e. this `raw_value_index_mask`).
+            // The type here matches the type of `AsyncKey::raw_value`.
+            std::uintptr_t free_slot_index = AsyncKey::raw_value_index_mask;
+
+            // It doesn't matter if we use `nullptr` or `INVALID_HANDLE_VALUE` here, but this must be consistent with a few other places in this class.
+            HANDLE iocp_handle = nullptr;
         };
         State state;
     };
