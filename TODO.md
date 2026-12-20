@@ -1,11 +1,16 @@
+Some old windows tests are now failing!
+
+Does AsyncManager need a dense list of keys even on Windows, so the user can iterate over them?
+
+Should `AsyncManager::{ReadUnbuffered,WriteUnbuffered}` also return a stream pointer?
+
 
 
 Function to apply all process settings at once, to be called at startup.
 Do we still want to remove the error messageboxes?
 
 
-
-* Interrupting processes
+Document that when pipe2 is missing on posix, the pipe creation is racy
 
 Tests:
     environment

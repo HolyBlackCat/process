@@ -12,10 +12,13 @@
 #include <em/process.hpp>
 
 #include <algorithm>
-#include <csignal>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+
+#ifndef _WIN32
+#include <csignal>
+#endif
 
 int main(int argc, char **argv)
 {

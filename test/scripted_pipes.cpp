@@ -7,7 +7,7 @@
 // * `wait N` - waits this many milliseconds.
 // * `use_stdout`, `use_stderr` - select which pipe is used for subsequent read operations (sic). Defaults to stdout.
 // * `write data status` - writes `data`, then checks that the status equals `status`,
-//     which is a `IoResult` enum, one of: `retry_later`, `end_of_buffer`, `end_of_stream`, `error`.
+//     which is a `IoResult` enum, one of: `not_ready`, `end_of_buffer`, `end_of_stream`, `error`.
 //     Passing status `ok` makes no sense, since we loop while it's `ok`.
 //     If `data` is a string `long`, then instead passes a long string designed to fill a pipe buffer.
 // * `read data status` - same, but for reads. This is affected by `use_stdout`/`use_stderr`.
@@ -56,7 +56,7 @@ int main(int argc, char **argv)
         {
             if (pipe_stdin)
                 throw std::runtime_error("Duplicate `pipe_stdin`.");
-            em::Proc::MakePipe(pipe_stdin, params.stdin_stream);
+            em::Proc::MakePipe(pipe_stdin, params.stream_stdin);
             continue;
         }
 
@@ -64,7 +64,7 @@ int main(int argc, char **argv)
         {
             if (pipe_stdout)
                 throw std::runtime_error("Duplicate `pipe_stdout`.");
-            em::Proc::MakePipe(params.stdout_stream, pipe_stdout);
+            em::Proc::MakePipe(params.stream_stdout, pipe_stdout);
             continue;
         }
 
@@ -72,7 +72,7 @@ int main(int argc, char **argv)
         {
             if (pipe_stderr)
                 throw std::runtime_error("Duplicate `pipe_stderr`.");
-            em::Proc::MakePipe(params.stderr_stream, pipe_stderr);
+            em::Proc::MakePipe(params.stream_stderr, pipe_stderr);
             continue;
         }
 

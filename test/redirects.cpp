@@ -27,19 +27,19 @@ int main(int argc, char **argv)
 
         if (arg == "null")
         {
-            params.stdin_stream = {};
+            params.stream_stdin = {};
         }
         else if (arg == "inherit")
         {
-            params.stdin_stream = em::Proc::inherit;
+            params.stream_stdin = em::Proc::inherit;
         }
         else if (arg == "file")
         {
-            params.stdin_stream = ConsumeArg();
+            params.stream_stdin = ConsumeArg();
         }
         else if (arg == "file_stream")
         {
-            params.stdin_stream = em::Proc::OpenInputFile(ConsumeArg(), em::Proc::Inherit::as_stdio_stream);
+            params.stream_stdin = em::Proc::OpenInputFile(ConsumeArg(), em::Proc::Inherit::as_stdio_stream);
         }
         else
         {
@@ -81,8 +81,8 @@ int main(int argc, char **argv)
             throw std::runtime_error("`" + name + "` redirect must be one of: `null`, `inherit`, `merge`, `file __`, `file_stream __`.");
         }
     };
-    OutputStream("stdout", params.stdout_stream);
-    OutputStream("stderr", params.stderr_stream);
+    OutputStream("stdout", params.stream_stdout);
+    OutputStream("stderr", params.stream_stderr);
 
     params.command = argv;
 

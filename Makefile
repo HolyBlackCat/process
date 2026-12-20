@@ -234,7 +234,7 @@ test_pipes: $(call exe_name,scripted_pipes) $(call exe_name,scripted_io)
 	# * Filling the pipe buffer.
 	$< pipe_stdin -- $(call exe_name,scripted_io) wait 100 read long -- write long end_of_buffer
 	# * Filling the pipe buffer on a non-blocking pipe.
-	$< pipe_stdin -- $(call exe_name,scripted_io) wait 100 -- nonblocking_writes write long retry_later
+	$< pipe_stdin -- $(call exe_name,scripted_io) wait 100 -- nonblocking_writes write long not_ready
 
 	# stdout:
 	# * Write then read.
@@ -242,7 +242,7 @@ test_pipes: $(call exe_name,scripted_pipes) $(call exe_name,scripted_io)
 	# * Blocking read, then write.
 	$< pipe_stdout -- $(call exe_name,scripted_io) wait 100 write Hello -- read Hello end_of_buffer read . end_of_stream
 	# * Non-blocking read with no input.
-	$< pipe_stdout -- $(call exe_name,scripted_io) wait 100 -- nonblocking_reads read . retry_later
+	$< pipe_stdout -- $(call exe_name,scripted_io) wait 100 -- nonblocking_reads read . not_ready
 	# * Closing stdout. On POSIX this would crash if `scripted_io` didn't ignore `SIGPIPE`. We ignore it to make the results consistent with Windows.
 	$< pipe_stdout -- $(call exe_name,scripted_io) write Hello wait 100 write_fails -- read Hello end_of_buffer close_read_pipe
 
@@ -252,7 +252,7 @@ test_pipes: $(call exe_name,scripted_pipes) $(call exe_name,scripted_io)
 	# * Blocking read, then write.
 	$< pipe_stderr -- $(call exe_name,scripted_io) use_stderr wait 100 write Hello -- use_stderr read Hello end_of_buffer read . end_of_stream
 	# * Non-blocking read with no input.
-	$< pipe_stderr -- $(call exe_name,scripted_io) use_stderr wait 100 -- use_stderr nonblocking_reads read . retry_later
+	$< pipe_stderr -- $(call exe_name,scripted_io) use_stderr wait 100 -- use_stderr nonblocking_reads read . not_ready
 	# * Closing stderr. On POSIX this would crash if `scripted_io` didn't ignore `SIGPIPE`. We ignore it to make the results consistent with Windows.
 	$< pipe_stderr -- $(call exe_name,scripted_io) use_stderr write Hello wait 100 write_fails -- use_stderr read Hello end_of_buffer close_read_pipe
 
