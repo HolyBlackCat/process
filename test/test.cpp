@@ -15,35 +15,30 @@ int main(int, char **argv)
 
     em::Proc::AsyncManager m;
     em::Proc::AsyncInputKey out_key = m.Add(std::move(out));
-    if (!out_key)
-    {
-        std::cout << "Failed to insert stdout into the manager: " << m.ErrorMessage() << '\n';
-        return 1;
-    }
     em::Proc::AsyncInputKey err_key = m.Add(std::move(err));
-    if (!err_key)
-    {
-        std::cout << "Failed to insert stderr into the manager: " << m.ErrorMessage() << '\n';
-        return 1;
-    }
+    m.ThrowError();
 
     std::string stream_names[2];
     stream_names[out_key.GetIndex()] = "stdout";
     stream_names[err_key.GetIndex()] = "stderr";
 
     char stream_buffers[2][5];
+    std::size_t stream_positions[2]{};
+
+    auto FlushStream = [&](em::Proc::AsyncInputKey key)
+    {
+        std::size_t &pos = stream_positions[key.GetIndex()];
+
+        if (pos == 0)
+            return;
+
+        std::cout << stream_names[key.GetIndex()] << " message: `" << std::string_view(stream_buffers[key.GetIndex()], pos) << "`\n";
+        pos = 0;
+    };
+
     auto HandleStream = [&](em::Proc::AsyncInputKey key)
     {
-        std::size_t pos = 0;
-
-        auto Flush = [&]
-        {
-            if (pos == 0)
-                return;
-
-            std::cout << stream_names[key.GetIndex()] << " sync message: `" << std::string_view(stream_buffers[key.GetIndex()], pos) << "`\n";
-            pos = 0;
-        };
+        std::size_t &pos = stream_positions[key.GetIndex()];
 
         while (true)
         {
@@ -53,19 +48,17 @@ int main(int, char **argv)
               case em::Proc::IoResult::ok:
                 break;
               case em::Proc::IoResult::not_ready:
-                Flush();
                 std::cout << stream_names[key.GetIndex()] << " became async\n";
                 return; // Became async.
               case em::Proc::IoResult::end_of_buffer:
-                Flush();
+                FlushStream(key);
                 break;
               case em::Proc::IoResult::end_of_stream:
-                Flush();
+                FlushStream(key);
                 std::cout << stream_names[key.GetIndex()] << " sync EOF\n";
                 m.Remove(key);
                 return;
               case em::Proc::IoResult::error:
-                Flush();
                 std::cout << stream_names[key.GetIndex()] << " sync error: " << m.GetStream(key)->ErrorMessage() << '\n';
                 m.Remove(key);
                 return;
@@ -80,31 +73,32 @@ int main(int, char **argv)
     {
         switch (e.result)
         {
-          case em::Proc::IoResult::ok:
+          case em::Proc::AsyncIoResult::ok:
             {
-                std::cout << stream_names[e.key.GetIndex()] << " async message: `" << std::string_view(stream_buffers[e.key.GetIndex()], e.num_bytes) << "`\n";
+                std::cout << stream_names[e.key.GetIndex()] << " became sync\n";
+
+                stream_positions[e.key.GetIndex()] += e.num_bytes;
 
                 em::Proc::AsyncInputKey key;
                 key.BasicAsyncKey::operator=(e.key);
                 HandleStream(key);
             }
             break;
-          case em::Proc::IoResult::not_ready:
-          case em::Proc::IoResult::end_of_buffer:
-            assert(false);
+          case em::Proc::AsyncIoResult::end_of_stream:
+            {
+                em::Proc::AsyncInputKey key;
+                key.BasicAsyncKey::operator=(e.key);
+                FlushStream(key);
+
+                std::cout << stream_names[e.key.GetIndex()] << " async EOF\n";
+                m.Remove(e.key);
+            }
             break;
-          case em::Proc::IoResult::end_of_stream:
-            if (e.num_bytes > 0)
-                std::cout << stream_names[e.key.GetIndex()] << " async EOF message: `" << std::string_view(stream_buffers[e.key.GetIndex()], e.num_bytes) << "`\n";
-            std::cout << stream_names[e.key.GetIndex()] << " async EOF\n";
-            m.Remove(e.key);
-            break;
-          case em::Proc::IoResult::error: break;
+          case em::Proc::AsyncIoResult::error:
             std::cout << stream_names[e.key.GetIndex()] << " async error: " << e.stream->ErrorMessage() << '\n';
             m.Remove(e.key);
             break;
         }
     }
-    if (m.HasError())
-        std::cout << "Manager error: " << m.ErrorMessage() << '\n';
+    m.ThrowError();
 }

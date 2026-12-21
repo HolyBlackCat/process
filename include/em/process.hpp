@@ -1225,12 +1225,25 @@ namespace em::Proc
         //   needs to read from it.
         not_ready,
 
-        // You passed zero bytes, nothing to do.
+        // You passed zero bytes, nothing to do. In other words, you passed `pos == data.size()`.
         end_of_buffer,
 
-        // Nothing more to read.
+        // Nothing more to read or write.
         // For a pipe, this means the remote end is closed. For a file, this is EOF.
         // For files this can only happen on read, but for pipes it can happen on both reads and writes.
+        end_of_stream,
+
+        // Something broke, call `ErrorMessage()` on the stream for more details.
+        error,
+    };
+
+    // A subset of `IoResult` that you can get from async events.
+    enum class AsyncIoResult
+    {
+        // Managed to read or write some bytes. See `AsyncEvent::num_bytes` for how many (on other result values it will be zero).
+        ok,
+
+        // The stream was disconnected while we were waiting. Zero bytes processed.
         end_of_stream,
 
         // Something broke, call `ErrorMessage()` on the stream for more details.
@@ -1251,6 +1264,18 @@ namespace em::Proc
         return "??";
     }
 
+    [[nodiscard]] inline const char *to_string(AsyncIoResult result)
+    {
+        switch (result)
+        {
+            case AsyncIoResult::ok:            return "ok";
+            case AsyncIoResult::end_of_stream: return "end_of_stream";
+            case AsyncIoResult::error:         return "error";
+        }
+        assert(false && "Invalid enum.");
+        return "??";
+    }
+
     namespace detail
     {
         #ifdef _WIN32
@@ -1264,29 +1289,36 @@ namespace em::Proc
         // Call this if a read/write operation returned failure, pass `GetLastError()`.
         // Returns the meaning of the `error` argument.
         // Or returns `IoResult::error` if something actually went wrong. Then use `detail::WinApiErrorToString(error)`.
-        [[nodiscard]] inline IoResult ReadWriteErrorToResult(bool is_read, ReadWriteAsyncKind kind, DWORD error)
+        template <ReadWriteAsyncKind Kind, typename EnumType = std::conditional_t<Kind == ReadWriteAsyncKind::finishing_async, AsyncIoResult, IoResult>>
+        [[nodiscard]] EnumType ReadWriteErrorToResult(bool is_read, DWORD error)
         {
-            if (kind == ReadWriteAsyncKind::starting_async && error == ERROR_IO_PENDING)
-                return IoResult::not_ready;
+            if constexpr (Kind == ReadWriteAsyncKind::starting_async)
+            {
+                if (error == ERROR_IO_PENDING)
+                    return EnumType::not_ready;
+            }
 
             if (error == ERROR_NO_DATA)
             {
                 if (is_read)
                 {
-                    // No data yet, retry later.
-
-                    // This shouldn't happen on async reads, those should instead give `ERROR_IO_PENDING`.
-                    assert(kind == ReadWriteAsyncKind::sync);
-                    if (kind != ReadWriteAsyncKind::sync)
-                        return IoResult::error; // Treat it as a error.
-
-                    return IoResult::not_ready;
+                    if constexpr (Kind == ReadWriteAsyncKind::sync)
+                    {
+                        // No data yet, retry later.
+                        return EnumType::not_ready;
+                    }
+                    else
+                    {
+                        // This shouldn't happen on async reads, those should instead give `ERROR_IO_PENDING`.
+                        assert(false);
+                        return EnumType::error; // Treat it as a error.
+                    }
                 }
                 else
                 {
                     // Specifically on write ends of pipes this means EOF. Why?!
                     // This better not happen randomly on blocking read pipes. It shouldn't.
-                    return IoResult::end_of_stream;
+                    return EnumType::end_of_stream;
                 }
             }
 
@@ -1304,30 +1336,40 @@ namespace em::Proc
                 error == ERROR_HANDLE_EOF
             )
             {
-                return IoResult::end_of_stream;
+                return EnumType::end_of_stream;
             }
 
-            return IoResult::error;
+            return EnumType::error;
         }
 
         // Call this if a read/write operation returned success, but zero bytes.
         // Pass `starting_async_op = true` when starting a potentially async operation. Pass false when starting a sync operation,
         //   or when processing events from an IOCP.
         // If this returns `IoResult::error`, then we didn't expect zero bytes and you should store an error message in your stream.
-        [[nodiscard]] inline IoResult ReadWriteZeroBytesToResult(bool is_read, ReadWriteAsyncKind kind)
+        template <ReadWriteAsyncKind Kind, typename EnumType = std::conditional_t<Kind == ReadWriteAsyncKind::finishing_async, AsyncIoResult, IoResult>>
+        EnumType ReadWriteZeroBytesToResult(bool is_read)
         {
-            if (!is_read && kind != ReadWriteAsyncKind::sync)
+            if (is_read)
             {
-                assert(false); // Huh.
-                return IoResult::error;
+                // For reads, this is EOF.
+                // Yes, this is a bit weird, but this is how `ReadFile()` normally reports it, apparently.
+                // The WinAPI docs claim that `ok == true && processed_size == 0` can also happen on a read end of a pipe when the other end calls `WriteFile()` with length 0,
+                //   but LLM-assisted testing shows that it's only the case for message-mode pipes, not our regular byte-mode pipes (tried writing first and then reading, and tried blocking a read first, and then writing from another thread).
+                return EnumType::end_of_stream;
             }
-
-            // For reads, this is EOF.
-            // Yes, this is a bit weird, but this is how `ReadFile()` normally reports it, apparently.
-            // The WinAPI docs claim that `ok == true && processed_size == 0` can also happen on a read end of a pipe when the other end calls `WriteFile()` with length 0,
-            //   but LLM-assisted testing shows that it's only the case for message-mode pipes, not our regular byte-mode pipes (tried writing first and then reading, and tried blocking a read first, and then writing from another thread).
-            // For writes, this supposedly indicates the pipe buffer being full.
-            return is_read ? IoResult::end_of_stream : IoResult::not_ready;
+            else
+            {
+                if constexpr (Kind == ReadWriteAsyncKind::sync)
+                {
+                    // For writes, this supposedly indicates the pipe buffer being full.
+                    return EnumType::not_ready;
+                }
+                else
+                {
+                    assert(false); // Huh.
+                    return EnumType::error;
+                }
+            }
         }
         #endif
     }
@@ -1477,11 +1519,13 @@ namespace em::Proc
         // This is mainly for internal use. Prefer to set this directly when creating handles, all our functions should have parameters for that.
         //
         // Note that this can be racy if this was set to true and you change it to false, since while it was true, another thread could've created a subprocess that inherited this handle.
-        // Returns true on success, false on failure. On failure, resets this instance to null and stores the error on it, call `ErrorMessage()` to get it.
+        // Returns true on success, false on failure.
         //
         // In the underlying OS APIs, on Windows this defaults to false, an on POSIX to true. But we override those defaults everywhere.
         bool SetInheritable(Inherit inheritable)
         {
+            if (HasError())
+                return false;
             if (StoreErrorIfNull())
                 return false;
 
@@ -1489,7 +1533,7 @@ namespace em::Proc
 
             if (!SetHandleInformation(Handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT * bool(inheritable)))
             {
-                *this = {error_message, std::string("`SetHandleInformation()` failed to change `HANDLE_FLAG_INHERIT`: ") + detail::WinApiErrorToString(GetLastError())};
+                error_string = std::string("`SetHandleInformation()` failed to change `HANDLE_FLAG_INHERIT`: ") + detail::WinApiErrorToString(GetLastError());
                 return false;
             }
 
@@ -1502,7 +1546,7 @@ namespace em::Proc
             int flags = fcntl(Handle(), F_GETFD);
             if (flags == -1)
             {
-                *this = {error_message, std::string("`fcntl(F_GETFD)` failed: ") + std::strerror(errno) + '.'};
+                error_string = std::string("`fcntl(F_GETFD)` failed: ") + std::strerror(errno) + '.';
                 return false;
             }
 
@@ -1515,7 +1559,7 @@ namespace em::Proc
             // Write flags.
             if (fcntl(Handle(), F_SETFD, flags))
             {
-                *this = {error_message, std::string("`fcntl(F_SETFD)` failed to change `FD_CLOEXEC`: ") + std::strerror(errno) + '.'};
+                error_string = std::string("`fcntl(F_SETFD)` failed to change `FD_CLOEXEC`: ") + std::strerror(errno) + '.';
                 return false;
             }
 
@@ -1526,6 +1570,8 @@ namespace em::Proc
       protected:
         bool CloseLow(bool store_error)
         {
+            // Not checking `HasError()`, obviously.
+
             if (store_error ? StoreErrorIfNull() : !*this)
                 return false;
 
@@ -1533,6 +1579,7 @@ namespace em::Proc
             bool ok = CloseHandle(state.handle); // Unlike POSIX `close()`, this returns non-zero on success.
             if (!ok && store_error)
             {
+                // Intentionally make the stream null on a failed close.
                 *this = {error_message, "`CloseHandle()` failed: " + detail::WinApiErrorToString(GetLastError())};
                 return false;
             }
@@ -1540,6 +1587,7 @@ namespace em::Proc
             bool ok = close(state.handle) == 0;
             if (!ok && store_error)
             {
+                // Intentionally make the stream null on a failed close.
                 *this = {error_message, std::string("`close()` failed: ") + std::strerror(errno) + '.'};
                 return false;
             }
@@ -1553,7 +1601,7 @@ namespace em::Proc
         // On failure, resets the handle to null so you don't miss the error.
         // Don't call this on the async streams on POSIX.
         // On Windows, `async_data_win` must be non-null for async streams, and null for sync streams.
-        template <bool Read>
+        template <bool Read, bool IsAsync>
         [[nodiscard]] IoResult ReadOrWriteUnbuffered(
             std::conditional_t<Read, std::span<char>, std::span<const char>> data,
             std::size_t &pos
@@ -1595,7 +1643,7 @@ namespace em::Proc
             {
                 auto error = GetLastError();
 
-                IoResult ret = detail::ReadWriteErrorToResult(Read, async_data_win ? detail::ReadWriteAsyncKind::starting_async : detail::ReadWriteAsyncKind::sync, error);
+                IoResult ret = detail::ReadWriteErrorToResult<IsAsync ? detail::ReadWriteAsyncKind::starting_async : detail::ReadWriteAsyncKind::sync>(Read, error);
                 if (ret == IoResult::error)
                 {
                     // Don't reset the stream to null at this error for now. Doesn't really matter, I guess.
@@ -1607,7 +1655,7 @@ namespace em::Proc
             }
             else if (processed_size == 0)
             {
-                IoResult ret = detail::ReadWriteZeroBytesToResult(Read, async_data_win ? detail::ReadWriteAsyncKind::starting_async : detail::ReadWriteAsyncKind::sync);
+                IoResult ret = detail::ReadWriteZeroBytesToResult<IsAsync ? detail::ReadWriteAsyncKind::starting_async : detail::ReadWriteAsyncKind::sync>(Read);
                 if (ret == IoResult::error)
                 {
                     error_string = Read ? "`ReadFile()` unexpectedly returned 0 bytes." : "`WriteFile()` unexpectedly returned 0 bytes.";
@@ -1702,9 +1750,11 @@ namespace em::Proc
         // NOTE: Don't call this on streams (including ends of pipes) that you'll pass to child processes. You should only call this on streams that you'll use yourself.
         // Set whether this stream is blocking. I.e. when there is nothing more to read or write, should the read/write call block until it can continue, or return immediately.
         // Defaults to true.
-        // Returns true on success, false on failure. On failure, resets this instance to null and stores the error on it, call `ErrorMessage()` to get it.
+        // Returns true on success, false on failure.
         bool SetBlocking(bool is_blocking)
         {
+            if (HasError())
+                return false;
             if (StoreErrorIfNull())
                 return false;
 
@@ -1720,7 +1770,7 @@ namespace em::Proc
             // The docs even claim that anonymous pipes are internally implemented as named pipes, so they say that stuff like this tends to work.
             if (!SetNamedPipeHandleState(Handle(), &new_mode, nullptr, nullptr))
             {
-                *this = {error_message, std::string("`SetNamedPipeHandleState()` failed to change `PIPE_NOWAIT`: ") + detail::WinApiErrorToString(GetLastError())};
+                error_string = std::string("`SetNamedPipeHandleState()` failed to change `PIPE_NOWAIT`: ") + detail::WinApiErrorToString(GetLastError());
                 return false;
             }
 
@@ -1734,7 +1784,7 @@ namespace em::Proc
             int flags = fcntl(Handle(), F_GETFL);
             if (flags == -1)
             {
-                *this = {error_message, std::string("`fcntl(F_GETFL)` failed: ") + std::strerror(errno) + '.'};
+                error_string = std::string("`fcntl(F_GETFL)` failed: ") + std::strerror(errno) + '.';
                 return false;
             }
 
@@ -1746,7 +1796,7 @@ namespace em::Proc
             // Write flags.
             if (fcntl(Handle(), F_SETFL, flags))
             {
-                *this = {error_message, std::string("`fcntl(F_SETFL)` failed to change `O_NONBLOCK`: ") + std::strerror(errno) + '.'};
+                error_string = std::string("`fcntl(F_SETFL)` failed to change `O_NONBLOCK`: ") + std::strerror(errno) + '.';
                 return false;
             }
 
@@ -1759,8 +1809,10 @@ namespace em::Proc
         // Returns null on error, then check `ErrorMessage()` for the error message.
         [[nodiscard]] std::optional<bool> GetBlocking()
         {
+            if (HasError())
+                return {};
             if (StoreErrorIfNull())
-                return false;
+                return {};
 
             #ifdef _WIN32
 
@@ -1805,7 +1857,7 @@ namespace em::Proc
         // You can call this in a loop while it keeps returning `ok`.
         [[nodiscard]] IoResult ReadUnbuffered(std::span<char> data, std::size_t &pos)
         {
-            return ReadOrWriteUnbuffered<true>(data, pos);
+            return ReadOrWriteUnbuffered<true, false>(data, pos);
         }
 
         // This version appends the data to the byte container `data`, which is usually a `std::string` or a `std::vector<char/unsigned char/std::byte/etc>`.
@@ -1839,7 +1891,7 @@ namespace em::Proc
         // You can call this in a loop while it keeps returning `ok`.
         [[nodiscard]] IoResult WriteUnbuffered(std::span<char> data, std::size_t &pos)
         {
-            return ReadOrWriteUnbuffered<false>(data, pos);
+            return ReadOrWriteUnbuffered<false, false>(data, pos);
         }
     };
 
@@ -1854,9 +1906,11 @@ namespace em::Proc
         // Sets `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` on the handle, which prevents unwanted IOCP events when
         //   the operation immediately completed synchronously, instead of becoming asynchronous.
         // Internally we need to call this on every async handle we create.
-        // Returns true on success. On failure, resets the handle to null and stores an error.
+        // Returns true on success. Check `ErrorMessage()` on failure.
         bool EnsureCorrectAsyncSettings_Win()
         {
+            if (HasError())
+                return false;
             if (StoreErrorIfNull())
                 return false;
             // This function accumulates the flags using `|=`. They can never be removed from the file.
@@ -1866,12 +1920,23 @@ namespace em::Proc
             // So we can't use that flag.
             if (!SetFileCompletionNotificationModes(Handle(), FILE_SKIP_COMPLETION_PORT_ON_SUCCESS))
             {
-                *this = {error_message, "`SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)` failed: " + detail::WinApiErrorToString(GetLastError())};
+                error_string = "`SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)` failed: " + detail::WinApiErrorToString(GetLastError());
                 return false;
             }
 
             return true;
         }
+        #endif
+
+      protected:
+        #ifdef _WIN32
+        // The offset into the handle. We increment it when reading/writing.
+        // This is a bit sketchy, but hear me out. For pipes and for output files in append mode, this does nothing.
+        // And for input files and non-append output files this is necessary.
+        // This is a tiny bit wasteful, since most of our async streams are pipes, but very convenient.
+        std::uint64_t file_pos_win = 0;
+
+        friend class AsyncManager;
         #endif
     };
 
@@ -2514,12 +2579,12 @@ namespace em::Proc
         }
 
         bool is_output = false;
-        bool is_async = false;
+        BasicAsyncIoStream *target_async_base = nullptr;
         std::visit(detail::Overload{
-            [&](const std::reference_wrapper<InputStream      > &) {                                  },
-            [&](const std::reference_wrapper<OutputStream     > &) {is_output = true;                 },
-            [&](const std::reference_wrapper<AsyncInputStream > &) {                  is_async = true;},
-            [&](const std::reference_wrapper<AsyncOutputStream> &) {is_output = true; is_async = true;},
+            [&](std::reference_wrapper<InputStream      > &    ) {                 },
+            [&](std::reference_wrapper<OutputStream     > &    ) {is_output = true;},
+            [&](std::reference_wrapper<AsyncInputStream > &elem) {                  target_async_base = &elem.get();},
+            [&](std::reference_wrapper<AsyncOutputStream> &elem) {is_output = true; target_async_base = &elem.get();},
         }, target);
 
         // Perform stream-type-specific validation on the parameters.
@@ -2580,7 +2645,7 @@ namespace em::Proc
             allow_creating
                 ? (existing == ExistingFile::keep ? OPEN_ALWAYS : existing == ExistingFile::error ? CREATE_NEW : CREATE_ALWAYS)
                 : (existing == ExistingFile::keep ? OPEN_EXISTING : TRUNCATE_EXISTING),
-            FILE_ATTRIBUTE_NORMAL | (is_async ? FILE_FLAG_OVERLAPPED : 0),
+            FILE_ATTRIBUTE_NORMAL | (target_async_base ? FILE_FLAG_OVERLAPPED : 0),
             nullptr
         );
 
@@ -2591,8 +2656,13 @@ namespace em::Proc
             return false;
         }
 
-        // Success.
+        // Take ownership.
         target_base = {take_ownership, handle};
+
+        // Set up some async settings. This can still fail.
+        if (target_async_base)
+            target_async_base->EnsureCorrectAsyncSettings_Win();
+
         return true;
 
         #else
@@ -6027,10 +6097,10 @@ namespace em::Proc
     struct AsyncOutputKey : BasicAsyncKey {}; // No constructors to inherit.
 
     // A single event received from `AsyncManager`. See `AsyncManager::GetSingleEvent()` for a more detailed explanation.
-    struct AsyncResult
+    struct AsyncEvent
     {
         BasicAsyncKey key;
-        IoResult result = IoResult::error;
+        AsyncIoResult result = AsyncIoResult::error;
         const BasicAsyncIoStream *stream = nullptr;
         std::size_t num_bytes = 0;
 
@@ -6310,7 +6380,7 @@ namespace em::Proc
         [[nodiscard]] IoResult ReadUnbuffered(AsyncInputKey key, std::span<char> data, std::size_t &pos)
         {
             if (Slot *slot = GetSlotByKey(key))
-                return slot->stable->stream.ReadOrWriteUnbuffered<true>(data, pos, &slot->stable->ovl);
+                return slot->stable->stream.ReadOrWriteUnbuffered<true, true>(data, pos, &slot->stable->ovl);
             else
                 return IoResult::error;
         }
@@ -6318,7 +6388,7 @@ namespace em::Proc
         [[nodiscard]] IoResult WriteUnbuffered(AsyncInputKey key, std::span<const char> data, std::size_t &pos)
         {
             if (Slot *slot = GetSlotByKey(key))
-                return slot->stable->stream.ReadOrWriteUnbuffered<false>(data, pos, &slot->stable->ovl);
+                return slot->stable->stream.ReadOrWriteUnbuffered<false, true>(data, pos, &slot->stable->ovl);
             else
                 return IoResult::error;
         }
@@ -6381,9 +6451,9 @@ namespace em::Proc
         // If it's `end_of_stream`, then the stream reached EOF and you should call `manager.Remove(key)` on it.
         // It should be impossible to get `not_ready` or `end_of_buffer` here.
         // `ret.stream` is purely for convenience, you can get the same stream from `manager.GetStream(ret.key)`.
-        [[nodiscard]] AsyncResult GetSingleEvent(int wait_ms)
+        [[nodiscard]] AsyncEvent GetSingleEvent(int wait_ms)
         {
-            AsyncResult ret;
+            AsyncEvent ret;
 
             if (HasError())
                 return ret;
@@ -6441,9 +6511,9 @@ namespace em::Proc
             if (!ok)
             {
                 assert(num_bytes_transferred == 0);
-                ret.result = detail::ReadWriteErrorToResult(is_read, detail::ReadWriteAsyncKind::finishing_async, error);
+                ret.result = detail::ReadWriteErrorToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read, error);
                 // For consistency with `ReadOrWriteUnbuffered()`, errors here don't make the stream null.
-                if (ret.result == IoResult::error)
+                if (ret.result == AsyncIoResult::error)
                     stream.error_string = "Async operation finished with an error: " + detail::WinApiErrorToString(error);
                 return ret;
             }
@@ -6451,15 +6521,18 @@ namespace em::Proc
             // No bytes transferred.
             if (num_bytes_transferred == 0)
             {
-                ret.result = detail::ReadWriteZeroBytesToResult(is_read, detail::ReadWriteAsyncKind::finishing_async);
+                ret.result = detail::ReadWriteZeroBytesToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read);
                 // For consistency with `ReadOrWriteUnbuffered()`, errors here don't make the stream null.
-                if (ret.result == IoResult::error)
+                if (ret.result == AsyncIoResult::error)
                     stream.error_string = "Async operation unexpectedly returned 0 bytes.";
                 return ret;
             }
 
-            ret.result = IoResult::ok;
+            ret.result = AsyncIoResult::ok;
             ret.num_bytes = num_bytes_transferred;
+
+            // Also update the position in the stream.
+            stream.file_pos_win += num_bytes_transferred;
 
             return ret;
         }
@@ -6470,7 +6543,7 @@ namespace em::Proc
             class Iterator
             {
               public:
-                using value_type = AsyncResult;
+                using value_type = AsyncEvent;
                 using difference_type = std::ptrdiff_t;
 
                 // Have to specify this manually, since the default deduction makes this a forward iterator, which isn't the right category.
@@ -6478,7 +6551,7 @@ namespace em::Proc
 
                 constexpr Iterator() {}
 
-                [[nodiscard]] const AsyncResult &operator*() const
+                [[nodiscard]] const AsyncEvent &operator*() const
                 {
                     return result;
                 }
@@ -6511,7 +6584,7 @@ namespace em::Proc
 
                 AsyncManager *manager = nullptr;
                 bool blocking = false;
-                AsyncResult result;
+                AsyncEvent result;
 
                 friend EventRange;
             };
@@ -6537,6 +6610,36 @@ namespace em::Proc
         }
 
       private:
+        template <bool Read>
+        [[nodiscard]] IoResult ReadOrWriteUnbuffered(
+            BasicAsyncKey key,
+            std::conditional_t<Read, std::span<char>, std::span<const char>> data,
+            std::size_t &pos
+        )
+        {
+            Slot *slot = GetSlotByKey(key);
+            if (!slot)
+                return IoResult::error;
+
+            Slot::Stable &stable = *slot->stable;
+
+            // Set up the "overlapped" struct (IO operation params).
+            stable.ovl = {}; // Seems to work without this, but probably a good idea.
+
+            // Set the operation offset. See the comment on `file_pos_win` for more details.
+            stable.ovl.Offset = DWORD(stable.stream.file_pos_win);
+            stable.ovl.OffsetHigh = DWORD(stable.stream.file_pos_win >> 32);
+
+            std::size_t old_pos = pos;
+            IoResult ret = slot->stable->stream.ReadOrWriteUnbuffered<Read, true>(data, pos, &slot->stable->ovl);
+
+            // Update the file position. We also need to do this when receiving an async event.
+            assert((ret == IoResult::ok) == (pos != old_pos));
+            stable.stream.file_pos_win += pos - old_pos;
+
+            return ret;
+        }
+
         struct Slot
         {
             struct Stable
