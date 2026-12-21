@@ -7,6 +7,11 @@ OUTPUT_DIR := test/output-$(CXX)
 WINDOWS := 0
 override WINDOWS := $(filter-out 0,$(WINDOWS))
 
+ifneq ($(WINDOWS),)
+# Silence some Wine BS.
+export WINEDEBUG := fixme-all
+endif
+
 EXT_EXE := $(if $(WINDOWS),.exe)
 
 EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes async_manager_basics
@@ -192,28 +197,28 @@ test_redirects: $(call exe_name,redirects) $(call exe_name,simple_io)
 	set -e && for file_method in file file_stream file_desc; do \
 		echo '------ Method:' $$file_method; \
 		echo '--- File stdout.'; \
-		rm $(TEST_DIR)/out.txt; \
+		rm -f $(TEST_DIR)/out.txt; \
 		$< null $$file_method $(TEST_DIR)/out.txt inherit $(call exe_name,simple_io) >$(stdout) 2>$(stderr); \
 		diff $(stdout) <(true); \
 		diff $(stderr) <(echo -e 'stderr[]$(maybe_cr)'); \
 		diff $(TEST_DIR)/out.txt <(echo -e 'stdout[]$(maybe_cr)'); \
 		\
 		echo '--- File stderr.'; \
-		rm $(TEST_DIR)/out.txt; \
+		rm -f $(TEST_DIR)/out.txt; \
 		$< null inherit $$file_method $(TEST_DIR)/out.txt $(call exe_name,simple_io) >$(stdout) 2>$(stderr); \
 		diff $(stdout) <(echo -e 'stdout[]$(maybe_cr)'); \
 		diff $(stderr) <(true); \
 		diff $(TEST_DIR)/out.txt <(echo -e 'stderr[]$(maybe_cr)'); \
 		\
 		echo '--- File stdout with stderr merged.'; \
-		rm $(TEST_DIR)/out.txt; \
+		rm -f $(TEST_DIR)/out.txt; \
 		$< null $$file_method $(TEST_DIR)/out.txt merge $(call exe_name,simple_io) >$(stdout) 2>$(stderr); \
 		diff $(stdout) <(true); \
 		diff $(stderr) <(true); \
 		diff $(TEST_DIR)/out.txt <(echo -e 'stdout[]$(maybe_cr)\nstderr[]$(maybe_cr)'); \
 		\
 		echo '--- File stderr with stdout merged.'; \
-		rm $(TEST_DIR)/out.txt; \
+		rm -f $(TEST_DIR)/out.txt; \
 		$< null merge $$file_method $(TEST_DIR)/out.txt $(call exe_name,simple_io) >$(stdout) 2>$(stderr); \
 		diff $(stdout) <(true); \
 		diff $(stderr) <(true); \
