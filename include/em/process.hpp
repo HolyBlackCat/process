@@ -6072,11 +6072,16 @@ namespace em::Proc
         [[nodiscard]] friend bool operator==(BasicAsyncKey, BasicAsyncKey) = default;
 
         // An index value. Those are always less than `AsyncManager::Capacity()`, so you can use them to index into your own arrays.
-        [[nodiscard]] std::size_t GetIndex() const
+        [[nodiscard]] std::size_t Index() const
         {
             assert(*this);
             return raw_value & detail::asynckey_index_mask;
         }
+
+        // Does this key point to an input stream?
+        [[nodiscard]] bool IsInput() const {return (raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_input;}
+        // Does this key point to an output stream?
+        [[nodiscard]] bool IsOutput() const {return (raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_output;}
 
         // Mainly for internal use.
         // This many higher bits in `raw_value` store the generation counter, while the rest are the index.
@@ -6084,7 +6089,8 @@ namespace em::Proc
         using GenerationCounterType = std::uint16_t;
 
         // Mainly for internal use. The generation counter corresponding to this index.
-        [[nodiscard]] GenerationCounterType GetGeneration() const
+        // Incrementing this makes the keys unique when we reuse indices.
+        [[nodiscard]] GenerationCounterType GenerationCounter() const
         {
             assert(*this);
             return GenerationCounterType(raw_value >> detail::asynckey_generation_counter_offset);
@@ -6114,7 +6120,7 @@ namespace em::Proc
         // Downcasts the stored key to an input key. Returns falsey if this object doesn't refer to an input stream.
         [[nodiscard]] AsyncInputKey GetInputKey() const
         {
-            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_input)
+            if (!key.IsInput())
                 return {};
             AsyncInputKey ret;
             ret.raw_value = key.raw_value;
@@ -6123,7 +6129,7 @@ namespace em::Proc
         // Downcasts the stored key to an output key. Returns falsey if this object doesn't refer to an output stream.
         [[nodiscard]] AsyncOutputKey GetOutputKey() const
         {
-            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output)
+            if (!key.IsOutput())
                 return {};
             AsyncOutputKey ret;
             ret.raw_value = key.raw_value;
@@ -6133,17 +6139,25 @@ namespace em::Proc
         // Downcasts the stored stream to an input stream. Returns null if this object doesn't refer to an input stream.
         [[nodiscard]] const AsyncInputStream *GetInputStream() const
         {
-            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_input)
+            if (!key.IsInput())
                 return nullptr;
             return static_cast<const AsyncInputStream *>(stream);
         }
         // Downcasts the stored stream to an output stream. Returns null if this object doesn't refer to an output stream.
         [[nodiscard]] const AsyncOutputStream *GetOutputStream() const
         {
-            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output)
+            if (!key.IsOutput())
                 return nullptr;
             return static_cast<const AsyncOutputStream *>(stream);
         }
+    };
+
+    // The immediate result of trying to perform IO on a stream in an `AsyncManager`.
+    // `result` is the only truly useful bit of information. The rest is there just in case, so you don't have to call `manager.Get(key)` yourself.
+    struct AsyncResult : AsyncSlot
+    {
+        // Intentionally not `AsyncIoResult`. That's in `AsyncEvent`.
+        IoResult result = IoResult::error;
     };
 
     // A single event received from `AsyncManager`. See `AsyncManager::GetSingleEvent()` for a more detailed explanation.
@@ -6224,7 +6238,7 @@ namespace em::Proc
         // Inserts (moves) a new stream into the manager. You get back a key describing the stream.
         // On failure returns a falsy instance and brings the manager into an error state. In that case,
         //   consult `manager.ErrorMessage()` for the error message, and then stop using the manager.
-        // You can use `key.GetIndex()` to index into your own array of metadata for the streams,
+        // You can use `key.Index()` to index into your own array of metadata for the streams,
         //   the size of which should be at at least `manager.Capacity()`.
         // Note! Do not try to clone those streams and insert copies. The effects are unspecified. (E.g. on Windows,
         //   if one copy is attached to an IOCP, the operations on the other copy are reported to that IOCP, because what's attached is
@@ -6306,20 +6320,14 @@ namespace em::Proc
         // If this returns `error`, then either the key is invalid, or the stream errored.
         // You can get the stream using `manager.GetStream(key)`, and then call `stream.HasError()` and `stream.ErrorMessage()` on it.
         // You can remove the offending stream using `manager.Remove(key)` and continue using this manager.
-        [[nodiscard]] IoResult ReadUnbuffered(AsyncInputKey key, std::span<char> data, std::size_t &pos)
+        [[nodiscard]] AsyncResult ReadUnbuffered(AsyncInputKey key, std::span<char> data, std::size_t &pos)
         {
-            if (Slot *slot = GetSlotByKey(key))
-                return slot->stable->stream.ReadOrWriteUnbuffered<true, true>(data, pos, &slot->stable->ovl);
-            else
-                return IoResult::error;
+            return ReadOrWriteUnbuffered<true>(key, data, pos);
         }
         // Same but for writes.
-        [[nodiscard]] IoResult WriteUnbuffered(AsyncInputKey key, std::span<const char> data, std::size_t &pos)
+        [[nodiscard]] AsyncResult WriteUnbuffered(AsyncInputKey key, std::span<const char> data, std::size_t &pos)
         {
-            if (Slot *slot = GetSlotByKey(key))
-                return slot->stable->stream.ReadOrWriteUnbuffered<false, true>(data, pos, &slot->stable->ovl);
-            else
-                return IoResult::error;
+            return ReadOrWriteUnbuffered<false>(key, data, pos);
         }
 
         // Returns a stored stream with additional information.
@@ -6334,7 +6342,7 @@ namespace em::Proc
 
         // The current capacity for the number of attached streams. This grows automatically.
         // Never shrinks.
-        // The `AsyncKey::GetIndex()` values are always less than this.
+        // The `AsyncKey::Index()` values are always less than this.
         [[nodiscard]] std::size_t Capacity() const
         {
             // Sic, we use the size. This gives the user a more correct smaller number,
@@ -6644,15 +6652,19 @@ namespace em::Proc
         }
 
         template <bool Read>
-        [[nodiscard]] IoResult ReadOrWriteUnbuffered(
+        [[nodiscard]] AsyncResult ReadOrWriteUnbuffered(
             BasicAsyncKey key,
             std::conditional_t<Read, std::span<char>, std::span<const char>> data,
             std::size_t &pos
         )
         {
+            AsyncResult ret;
+
             Slot *slot = GetSlotByKey(key);
             if (!slot)
-                return IoResult::error;
+                return ret;
+
+            ret.AsyncSlot::operator=(slot->ToPublicSlotDesc(key));
 
             Slot::Stable &stable = *slot->stable;
 
@@ -6664,10 +6676,10 @@ namespace em::Proc
             stable.ovl.OffsetHigh = DWORD(stable.stream.file_pos_win >> 32);
 
             std::size_t old_pos = pos;
-            IoResult ret = slot->stable->stream.ReadOrWriteUnbuffered<Read, true>(data, pos, &slot->stable->ovl);
+            ret.result = slot->stable->stream.ReadOrWriteUnbuffered<Read, true>(data, pos, &slot->stable->ovl);
 
             // Update the file position. We also need to do this when receiving an async event.
-            assert((ret == IoResult::ok) == (pos != old_pos));
+            assert((ret.result == IoResult::ok) == (pos != old_pos));
             stable.stream.file_pos_win += pos - old_pos;
 
             return ret;
@@ -6768,7 +6780,7 @@ namespace em::Proc
         // An unoccupied slot counts as an invalid key.
         [[nodiscard]] Slot *GetSlotByKey(BasicAsyncKey key)
         {
-            std::size_t i = key.GetIndex();
+            std::size_t i = key.Index();
             if (i >= state.slots.size())
                 return nullptr; // Index out of range.
 

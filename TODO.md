@@ -1,5 +1,3 @@
-Some old windows tests are now failing!
-
 Does AsyncManager need a dense list of keys even on Windows, so the user can iterate over them?
 
 Should `AsyncManager::{ReadUnbuffered,WriteUnbuffered}` also return a stream pointer?
@@ -15,37 +13,15 @@ Document that when pipe2 is missing on posix, the pipe creation is racy
 Tests:
     environment
     chdir
-
-Test that `hidden` vs `none` console modes indeed do what we say they do (related to console functions erroring or not)
-
-
-Pipes on Windows:
-  * Must use a named pipe if at least one end is async
-  * `PIPE_REJECT_REMOTE_CLIENTS` for named pipes?
-  * For named pipes, create the read end with `CreateNamedPipe` and the write end with `CreateFile`.
-    It seems to work both ways, but if someone wants to break our app, they could try to connect to the pipe themselves after `CreateNamedPipe` but before I do `CreateFile`, and it's apparently harder to do if `CreateNamedPipe` creates the read end, since the permissions to connect to the write end are harder to come by, at least if Claude is to be trusted.
-    Use inline relaxed atomci as a counter, and also add the address of the atomic to the name in case there are multiple dlls.
-  * `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` to only signal IOCP if the op was delayed.
-
-  * Prevent cloning async handles? Claude says the IOCP attachment is per underlying file object, not per handle.
-    If we do this, do we still want the inheritable list use the true base class? Or the sync base?
-
-
-
-* Async/polling:
-
-    MakePipe needs async variants
-
-    OpenFile needs async variants
-
 Compilation tests:
+    without exceptions
     with and without EM_PROC_HAVE_PIPE2
     with and without EM_PROC_CAN_DETECT_CORE_DUMPS
 
 
-* Test builds without exceptions.
-
 * Async waiting for process termination: jobs (with IOCP) on Windows, fdpid_open on Linux if supported and enabled, dummy pipes on POSIX otherwise
+
+
 
 Maybe later:
 
