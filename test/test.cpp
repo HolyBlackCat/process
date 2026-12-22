@@ -59,7 +59,7 @@ int main(int, char **argv)
                 m.Remove(key);
                 return;
               case em::Proc::IoResult::error:
-                std::cout << stream_names[key.GetIndex()] << " sync error: " << m.GetStream(key)->ErrorMessage() << '\n';
+                std::cout << stream_names[key.GetIndex()] << " sync error: " << m.Get(key).stream->ErrorMessage() << '\n';
                 m.Remove(key);
                 return;
             }
@@ -74,25 +74,14 @@ int main(int, char **argv)
         switch (e.result)
         {
           case em::Proc::AsyncIoResult::ok:
-            {
-                std::cout << stream_names[e.key.GetIndex()] << " became sync\n";
-
-                stream_positions[e.key.GetIndex()] += e.num_bytes;
-
-                em::Proc::AsyncInputKey key;
-                key.BasicAsyncKey::operator=(e.key);
-                HandleStream(key);
-            }
+            std::cout << stream_names[e.key.GetIndex()] << " became sync\n";
+            stream_positions[e.key.GetIndex()] += e.num_bytes;
+            HandleStream(e.GetInputKey());
             break;
           case em::Proc::AsyncIoResult::end_of_stream:
-            {
-                em::Proc::AsyncInputKey key;
-                key.BasicAsyncKey::operator=(e.key);
-                FlushStream(key);
-
-                std::cout << stream_names[e.key.GetIndex()] << " async EOF\n";
-                m.Remove(e.key);
-            }
+            FlushStream(e.GetInputKey());
+            std::cout << stream_names[e.key.GetIndex()] << " async EOF\n";
+            m.Remove(e.key);
             break;
           case em::Proc::AsyncIoResult::error:
             std::cout << stream_names[e.key.GetIndex()] << " async error: " << e.stream->ErrorMessage() << '\n';

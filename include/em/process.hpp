@@ -1223,6 +1223,8 @@ namespace em::Proc
         // Otherwise it can come from a non-blocking stream. Then it means the buffer is full, and you should retry later.
         // On pipe read, this means the the other end hasn't produced new data yet. On pipe write, this means the pipe buffer is full and the other end
         //   needs to read from it.
+        // When you get this from an async operation, you may or may not want to flush your buffer, to avoid the delay while waiting for the async
+        //   operation. But if you do this, you have to remember the current offset in the buffer, and not use that part of the buffer the second time.
         not_ready,
 
         // You passed zero bytes, nothing to do. In other words, you passed `pos == data.size()`.
@@ -6017,6 +6019,44 @@ namespace em::Proc
         State state;
     };
 
+
+    namespace detail
+    {
+        // `std::uintptr_t` type in those must be synced with the type of `BasicAsyncKey::raw_value`.
+
+        // How many bits in `raw_value` to skip to get to the generation counter.
+        // The subtracted value here must be synced with the number of bytes in `BasicAsyncKey::GenerationCounterType`.
+        inline constexpr std::uintptr_t asynckey_generation_counter_offset = (sizeof(std::uintptr_t) - 2) * 8;
+        // The mask of the generation counter. This fills some
+        inline constexpr std::uintptr_t asynckey_generation_counter_mask = -(std::uintptr_t(1) << asynckey_generation_counter_offset);
+
+        // If this bit is set, we think an async operation on this stream is in progress.
+        // This can get stale and remain true after the operation finishes, until we check for it.
+        // This should never appear in keys returned to the user.
+        inline constexpr std::uintptr_t asynckey_active_async_op_bit = std::uintptr_t(1) << (asynckey_generation_counter_offset - 1);
+
+        // The two bits used to represent the stream kind (input, output, process).
+        // If those bits are unset, the slot is free.
+        inline constexpr std::uintptr_t asynckey_stream_kind_mask     = std::uintptr_t(0b11) << (asynckey_generation_counter_offset - 3);
+        inline constexpr std::uintptr_t asynckey_stream_kind_input    = std::uintptr_t(0b01) << (asynckey_generation_counter_offset - 3);
+        inline constexpr std::uintptr_t asynckey_stream_kind_output   = std::uintptr_t(0b10) << (asynckey_generation_counter_offset - 3);
+        inline constexpr std::uintptr_t asynckey_stream_kind_process  = std::uintptr_t(0b11) << (asynckey_generation_counter_offset - 3);
+
+        // The mask for bits that represent the index (this excludes the generation counter and the free slot bit).
+        inline constexpr std::uintptr_t asynckey_index_mask = (std::uintptr_t(1) << (asynckey_generation_counter_offset - 3)) - 1;
+
+        // Check that all the masks/bits for `asynckey` above are sane (not overlapping). This is a best effort check.
+        static_assert(
+            (
+                asynckey_generation_counter_mask ^
+                asynckey_active_async_op_bit ^
+                asynckey_stream_kind_mask ^
+                asynckey_index_mask
+            )
+            == std::uintptr_t(-1)
+        );
+    }
+
     // When you add an IO stream to `AsyncManager`, you get this key in return, that can then be used to manipulate the stream inside of `AsyncManager`.
     // This is a base class for such keys. See `AsyncInputKey`, `AsyncOutputKey` below.
     struct BasicAsyncKey
@@ -6035,7 +6075,7 @@ namespace em::Proc
         [[nodiscard]] std::size_t GetIndex() const
         {
             assert(*this);
-            return raw_value & raw_value_index_mask;
+            return raw_value & detail::asynckey_index_mask;
         }
 
         // Mainly for internal use.
@@ -6047,9 +6087,8 @@ namespace em::Proc
         [[nodiscard]] GenerationCounterType GetGeneration() const
         {
             assert(*this);
-            return GenerationCounterType(raw_value >> raw_value_generation_counter_offset);
+            return GenerationCounterType(raw_value >> detail::asynckey_generation_counter_offset);
         }
-
 
         // Accessing this directly isn't useful. We do it for internal purposes.
         // The size of this on Windows is made to match the size of the argument `CompletionKey` of `CreateIoCompletionPort()`.
@@ -6057,38 +6096,6 @@ namespace em::Proc
         //   but passing it through `CompletionKey` is a tiny bit easier.
         // And on POSIX, we just use the same type for consistency with Windows.
         std::uintptr_t raw_value = std::uintptr_t(-1);
-
-        // Mainly for internal use. How many bits in `raw_value` to skip to get to the generation counter.
-        static constexpr std::uintptr_t raw_value_generation_counter_offset = (sizeof raw_value - sizeof(GenerationCounterType)) * 8;
-        // Mainly for internal use. The mask of the generation counter. This fills some
-        static constexpr std::uintptr_t raw_value_generation_counter_mask = -(std::uintptr_t(1) << raw_value_generation_counter_offset);
-        // Mainly for internal use. If this bit is set, this is a free slot.
-        // This should never appear in keys returned to the user.
-        static constexpr std::uintptr_t raw_value_free_slot_bit = std::uintptr_t(1) << (raw_value_generation_counter_offset - 1);
-        // Mainly for internal use. If this bit is set, we think an async operation on this stream is in progress.
-        // This can get stale and remain true after the operation finishes, until we check for it.
-        // This should never appear in keys returned to the user.
-        static constexpr std::uintptr_t raw_value_active_async_op_bit = std::uintptr_t(1) << (raw_value_generation_counter_offset - 2);
-        // Mainly for internal use. The mask for bits that represent the index (this excludes the generation counter and the free slot bit).
-        static constexpr std::uintptr_t raw_value_index_mask = raw_value_active_async_op_bit - 1;
-
-        #ifdef _WIN32
-        // Mainly for internal use. This is used in IOCP completion keys. Those don't use any of the bits above (only the index and
-        //   the generation counter), so we're free to reuse one of the status bits for this.
-        // If set, indicates that this is a read operation, as opposed to a write one. We need this
-        static constexpr std::uintptr_t raw_value_iocp_read_op_bit_win = raw_value_free_slot_bit;
-        #endif
-
-        // Check that all the masks/bits for `raw_value` above are sane (not overlapping). This is a best effort check.
-        static_assert(
-            (
-                raw_value_generation_counter_mask ^
-                raw_value_free_slot_bit ^
-                raw_value_active_async_op_bit ^
-                raw_value_index_mask
-            )
-            == std::size_t(-1)
-        );
     };
 
     // Represents an `AsyncInputStream` stored in a `AsyncManager`.
@@ -6096,15 +6103,59 @@ namespace em::Proc
     // Represents an `AsyncOutputStream` stored in a `AsyncManager`.
     struct AsyncOutputKey : BasicAsyncKey {}; // No constructors to inherit.
 
-    // A single event received from `AsyncManager`. See `AsyncManager::GetSingleEvent()` for a more detailed explanation.
-    struct AsyncEvent
+    // Describes a single stream stored in an `AsyncManager`.
+    struct AsyncSlot
     {
         BasicAsyncKey key;
-        AsyncIoResult result = AsyncIoResult::error;
         const BasicAsyncIoStream *stream = nullptr;
-        std::size_t num_bytes = 0;
 
         [[nodiscard]] explicit operator bool() const {return bool(stream);}
+
+        // Downcasts the stored key to an input key. Returns falsey if this object doesn't refer to an input stream.
+        [[nodiscard]] AsyncInputKey GetInputKey() const
+        {
+            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_input)
+                return {};
+            AsyncInputKey ret;
+            ret.raw_value = key.raw_value;
+            return ret;
+        }
+        // Downcasts the stored key to an output key. Returns falsey if this object doesn't refer to an output stream.
+        [[nodiscard]] AsyncOutputKey GetOutputKey() const
+        {
+            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output)
+                return {};
+            AsyncOutputKey ret;
+            ret.raw_value = key.raw_value;
+            return ret;
+        }
+
+        // Downcasts the stored stream to an input stream. Returns null if this object doesn't refer to an input stream.
+        [[nodiscard]] const AsyncInputStream *GetInputStream() const
+        {
+            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_input)
+                return nullptr;
+            return static_cast<const AsyncInputStream *>(stream);
+        }
+        // Downcasts the stored stream to an output stream. Returns null if this object doesn't refer to an output stream.
+        [[nodiscard]] const AsyncOutputStream *GetOutputStream() const
+        {
+            if ((key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output)
+                return nullptr;
+            return static_cast<const AsyncOutputStream *>(stream);
+        }
+    };
+
+    // A single event received from `AsyncManager`. See `AsyncManager::GetSingleEvent()` for a more detailed explanation.
+    struct AsyncEvent : AsyncSlot
+    {
+        // This object will be falsey if we're out of events or on `AsyncManager` error.
+
+        // `ok` if we read/wrote some bytes (check `num_bytes`), or `end_of_stream` on EOF, or `error` on stream error (check `stream->ErrorMessage()`).
+        // Check `operator bool` before you check this.
+        AsyncIoResult result = AsyncIoResult::error;
+        // How many bytes were read or written.
+        std::size_t num_bytes = 0;
     };
 
     // Stores IO streams and performs async IO operations on them. Single-threaded.
@@ -6137,14 +6188,14 @@ namespace em::Proc
                 // Also detect streams that have already finished their async operations, but we haven't consumed their events yet, so we can skip them.
                 for (Slot &slot : state.slots)
                 {
-                    if (!(slot.key.raw_value & BasicAsyncKey::raw_value_active_async_op_bit))
+                    if (!(slot.key_and_data.raw_value & detail::asynckey_active_async_op_bit))
                         continue; // Certainly no async operation in progress, skip.
 
                     if (!slot.IsAsyncOperationTrulyInProgress_Win())
                     {
                         // The operation has already finished, skip.
                         // Normally this bit is supposed to stay until the event is consumed, but here I'm removing it for the next loop, see below.
-                        slot.key.raw_value &= ~BasicAsyncKey::raw_value_active_async_op_bit;
+                        slot.key_and_data.raw_value &= ~detail::asynckey_active_async_op_bit;
                         continue;
                     }
 
@@ -6154,7 +6205,7 @@ namespace em::Proc
                 // Block until the streams finish their async operations.
                 for (Slot &slot : state.slots)
                 {
-                    if (!(slot.key.raw_value & BasicAsyncKey::raw_value_active_async_op_bit))
+                    if (!(slot.key_and_data.raw_value & detail::asynckey_active_async_op_bit))
                         continue; // No async operation in progress, skip. Note that we can update this bit in the loop above.
 
                     slot.BlockUntilFinished_Win();
@@ -6182,137 +6233,15 @@ namespace em::Proc
         [[nodiscard]] AsyncInputKey Add(AsyncInputStream &&stream)
         {
             AsyncInputKey ret;
-            ret.BasicAsyncKey::operator=(Add(static_cast<BasicAsyncIoStream &&>(stream)));
+            ret.BasicAsyncKey::operator=(AddLow(detail::asynckey_stream_kind_input, static_cast<BasicAsyncIoStream &&>(stream)));
             return ret;
         }
         // This is the version for output streams.
         [[nodiscard]] AsyncOutputKey Add(AsyncOutputStream &&stream)
         {
             AsyncOutputKey ret;
-            ret.BasicAsyncKey::operator=(Add(static_cast<BasicAsyncIoStream &&>(stream)));
+            ret.BasicAsyncKey::operator=(AddLow(detail::asynckey_stream_kind_output, static_cast<BasicAsyncIoStream &&>(stream)));
             return ret;
-        }
-        // This is a generic version for any async streams. You normally don't want this one, mainly for internal use.
-        [[nodiscard]] BasicAsyncKey Add(BasicAsyncIoStream &&stream)
-        {
-            // Do nothing if the manager itself is in an error state.
-            // This is a nice thing to do, since we can add errors to the manager below (when inserting an errored stream).
-            if (HasError())
-                return {};
-
-            // Check inserted stream for errors.
-            if (stream.HasError())
-            {
-                // For this class we don't overwrite `*this` on failure. Destroying the old instance involves a bunch of WinAPI calls,
-                //   feels wrong to force that on error.
-                error_string = "Bad stream inserted: " + stream.ErrorMessage();
-                return {};
-            }
-
-            // Check inserted stream for being null.
-            if (!stream)
-            {
-                error_string = "Null stream inserted.";
-                return {};
-            }
-
-            // Find a free slot or create a new one. Also determine the key.
-            BasicAsyncKey ret_key; // Note that `raw_value` defaults to
-            Slot *slot = nullptr;
-            if (state.free_slot_index != BasicAsyncKey::raw_value_index_mask)
-            {
-                // We have a free slot.
-
-                slot = &state.slots[state.free_slot_index];
-
-                // Assert that the slot has the free bit set.
-                assert(slot->key.raw_value & BasicAsyncKey::raw_value_free_slot_bit);
-
-                // Remove the free slot bit.
-                slot->key.raw_value &= ~BasicAsyncKey::raw_value_free_slot_bit;
-
-                // Assemble the resulting key.
-                ret_key.raw_value = state.free_slot_index;
-                ret_key.raw_value |= slot->key.raw_value & BasicAsyncKey::raw_value_generation_counter_mask;
-
-                // Update the free list.
-                state.free_slot_index = slot->key.raw_value & BasicAsyncKey::raw_value_index_mask;
-                #ifdef _WIN32
-                // Zero the index in the slot. We only need to preserve the generation counter.
-                slot->key.raw_value &= ~BasicAsyncKey::raw_value_index_mask;
-                #else
-                #error need dense index here
-                #endif
-            }
-            else
-            {
-                // We have no free slots, need a new one.
-
-                // The bits outside of the index are left zeroed: free slot bit is false, and the generation is zero.
-                ret_key.raw_value = state.slots.size();
-                if (ret_key.raw_value & ~BasicAsyncKey::raw_value_index_mask)
-                {
-                    // How did you get an index so large?
-                    assert(false);
-                    error_string = "Too many streams inserted into an async manager.";
-                    return {};
-                }
-
-                slot = &state.slots.emplace_back();
-                #ifdef _WIN32
-                // Here we only store the generation counter, which is zero. Not storing any index.
-                slot->key.raw_value = 0;
-                #else
-                #error need dense index here
-                #endif
-
-                // This can't really be lazy. We'll need it to exist on the first read/write operation, even if it ends up not being delayed.
-                // So no point in being lazy with this.
-                slot->stable = std::make_unique<Slot::Stable>();
-            }
-
-            // Save the stream.
-            slot->stable->stream = std::move(stream);
-
-            // Create the IOCP on the first stream insertion.
-            // We could do something clever here and merge the branches, but it's easier not to.
-            if (!state.iocp_handle)
-            {
-                // Apparently the number of threads controls how many threads can poll the IOCP for completed tasks.
-                // It's not entirely clear from the docs, but apparently the first poll attaches the thread to the IOCP,
-                //   so other threads then can't poll it, even if the original thread is not actively doing it right now.
-                state.iocp_handle = CreateIoCompletionPort(slot->stable->stream.Handle(), nullptr, ret_key.raw_value, /*max num threads:*/1);
-
-                // Returns null on failure, not `INVALID_HANDLE_VALUE`.
-                if (!state.iocp_handle)
-                {
-                    assert(false);
-                    error_string = "`CreateIoCompletionPort()` failed to create IOCP: " + detail::WinApiErrorToString(GetLastError());
-                    return {};
-                }
-            }
-            else
-            {
-                // `NumberOfConcurrentThreads` (I'm passing `0` here) should be ignored here, since we passed a non-null `ExistingCompletionPort`.
-                HANDLE result = CreateIoCompletionPort(slot->stable->stream.Handle(), state.iocp_handle, ret_key.raw_value, 0);
-
-                if (!result)
-                {
-                    assert(false);
-                    error_string = "`CreateIoCompletionPort()` failed to add handle to an existing IOCP: " + detail::WinApiErrorToString(GetLastError());
-                    return {};
-                }
-
-                assert(result == state.iocp_handle);
-            }
-
-            // Check that neither the returned key nor `slot->key` have any weird bits set.
-            assert(!((slot->key.raw_value | ret_key.raw_value) & (BasicAsyncKey::raw_value_free_slot_bit | BasicAsyncKey::raw_value_active_async_op_bit)));
-
-            // Increment filled slot counter.
-            state.num_filled_slots++;
-
-            return ret_key;
         }
 
         // Removes the stream from the manager. This destroys the stream.
@@ -6338,28 +6267,28 @@ namespace em::Proc
             #endif
 
             // Increment generation counter. I decided to do it on removal only, and not on insertion. This nicely makes 0 the initial generation.
-            slot->key.raw_value += std::uintptr_t(1) << BasicAsyncKey::raw_value_generation_counter_offset;
+            slot->key_and_data.raw_value += std::uintptr_t(1) << detail::asynckey_generation_counter_offset;
 
             // Mark as not having async operation in progress.
             // The cancellation above on Windows doesn't reset this. And we need this on POSIX anyway.
-            slot->key.raw_value &= ~BasicAsyncKey::raw_value_active_async_op_bit;
+            slot->key_and_data.raw_value &= ~detail::asynckey_active_async_op_bit;
 
-            // Mark as free.
-            slot->key.raw_value |= BasicAsyncKey::raw_value_free_slot_bit;
+            // Mark as free, by removing the stream kind.
+            slot->key_and_data.raw_value &= ~detail::asynckey_stream_kind_mask;
 
             // Add to the free list.
             #ifdef _WIN32
             // On Windows, the index bits in non-empty slots are always zero.
-            assert(!(slot->key.raw_value & BasicAsyncKey::raw_value_index_mask));
+            assert(!(slot->key_and_data.raw_value & detail::asynckey_index_mask));
             #else
             // Zero the index bits.
-            slot->key.raw_value &= ~BasicAsyncKey::raw_value_index_mask;
+            slot->key_and_data.raw_value &= ~detail::asynckey_index_mask;
             #endif
             // `free_slot_index` should only contain the index.
-            assert(!(state.free_slot_index & ~BasicAsyncKey::raw_value_index_mask));
-            slot->key.raw_value |= state.free_slot_index;
+            assert(!(state.free_slot_index & ~detail::asynckey_index_mask));
+            slot->key_and_data.raw_value |= state.free_slot_index;
 
-            state.free_slot_index = key.raw_value & BasicAsyncKey::raw_value_index_mask;
+            state.free_slot_index = key.raw_value & detail::asynckey_index_mask;
 
             // Decrement filled slot counter.
             state.num_filled_slots--;
@@ -6393,35 +6322,14 @@ namespace em::Proc
                 return IoResult::error;
         }
 
-        // Returns the stored stream with this key, or null if the key is invalid.
-        // This version is for input streams. Returning a typed stream isn't terribly useful here, but I suppose why not.
-        [[nodiscard]] const AsyncInputStream *GetStream(AsyncInputKey key) const
+        // Returns a stored stream with additional information.
+        // The result will be falsey if the key is invalid.
+        [[nodiscard]] AsyncSlot Get(AsyncInputKey key) const
         {
-            return static_cast<const AsyncInputStream *>(GetStream(static_cast<BasicAsyncKey &&>(key)));
-        }
-        // This version is for output streams.
-        [[nodiscard]] const AsyncOutputStream *GetStream(AsyncOutputKey key) const
-        {
-            return static_cast<const AsyncOutputStream *>(GetStream(static_cast<BasicAsyncKey &&>(key)));
-        }
-        // This is a generic version for any async streams. You normally don't want this one, mainly for internal use.
-        [[nodiscard]] const BasicAsyncIoStream *GetStream(BasicAsyncKey key) const
-        {
-            if (auto opt = GetSlotByKey(key))
-                return &opt->stable->stream;
+            if (const Slot *opt = GetSlotByKey(key))
+                return opt->ToPublicSlotDesc(key);
             else
-                return nullptr;
-        }
-
-        // Returns true if an async operation is currently in progress for this key.
-        // If the key is invalid, returns false and writes true to `*out_invalid_key`. Otherwise writes false to it.
-        // This value doesn't update to false it real time. It only becomes false when you receive the corresponding event.
-        [[nodiscard]] bool IsAsyncOperationInProgress(BasicAsyncKey key, bool *out_invalid_key = nullptr) const
-        {
-            auto opt = GetSlotByKey(key);
-            if (out_invalid_key)
-                *out_invalid_key = !opt;
-            return opt && opt->key.raw_value & BasicAsyncKey::raw_value_active_async_op_bit;
+                return {};
         }
 
         // The current capacity for the number of attached streams. This grows automatically.
@@ -6484,11 +6392,7 @@ namespace em::Proc
             // We have a valid event. Begin assembling the result struct:
 
             // Assert that the reported key doesn't have any weird bits set.
-            assert(!(completion_key & ~(BasicAsyncKey::raw_value_generation_counter_mask | BasicAsyncKey::raw_value_index_mask | BasicAsyncKey::raw_value_iocp_read_op_bit_win)));
-
-            // Is this a read operation?
-            const bool is_read = completion_key & BasicAsyncKey::raw_value_iocp_read_op_bit_win;
-            completion_key &= ~BasicAsyncKey::raw_value_iocp_read_op_bit_win;
+            assert(!(completion_key & detail::asynckey_active_async_op_bit));
 
             // Key.
             ret.key.raw_value = completion_key;
@@ -6506,6 +6410,9 @@ namespace em::Proc
             #pragma GCC diagnostic pop
             #endif
             ret.stream = &stream;
+
+            // Using `!= output` to include the process state streams as "read".
+            const bool is_read = (ret.key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output;
 
             // IO error.
             if (!ok)
@@ -6610,6 +6517,132 @@ namespace em::Proc
         }
 
       private:
+        // This is a generic version for any async streams. You normally don't want this one, mainly for internal use.
+        [[nodiscard]] BasicAsyncKey AddLow(std::uintptr_t stream_kind_bits, BasicAsyncIoStream &&stream)
+        {
+            // `stream_kind_bits` must only contain the bits in the stream kind mask, and those bits can't be all zeroes.
+            assert(stream_kind_bits != 0 && !(stream_kind_bits & ~detail::asynckey_stream_kind_mask));
+
+            // Do nothing if the manager itself is in an error state.
+            // This is a nice thing to do, since we can add errors to the manager below (when inserting an errored stream).
+            if (HasError())
+                return {};
+
+            // Check inserted stream for errors.
+            if (stream.HasError())
+            {
+                // For this class we don't overwrite `*this` on failure. Destroying the old instance involves a bunch of WinAPI calls,
+                //   feels wrong to force that on error.
+                error_string = "Bad stream inserted: " + stream.ErrorMessage();
+                return {};
+            }
+
+            // Check inserted stream for being null.
+            if (!stream)
+            {
+                error_string = "Null stream inserted.";
+                return {};
+            }
+
+            // Find a free slot or create a new one. Also determine the key.
+            BasicAsyncKey ret_key; // Note that `raw_value` defaults to
+            Slot *slot = nullptr;
+            if (state.free_slot_index != detail::asynckey_index_mask)
+            {
+                // We have a free slot.
+
+                slot = &state.slots[state.free_slot_index];
+
+                // Assemble the resulting key.
+                ret_key.raw_value = state.free_slot_index;
+                ret_key.raw_value |= slot->key_and_data.raw_value & detail::asynckey_generation_counter_mask;
+
+                // Update the free list.
+                state.free_slot_index = slot->key_and_data.raw_value & detail::asynckey_index_mask;
+                #ifdef _WIN32
+                // Zero the index in the slot. We only need to preserve the generation counter.
+                slot->key_and_data.raw_value &= ~detail::asynckey_index_mask;
+                #else
+                #error need dense index here
+                #endif
+            }
+            else
+            {
+                // We have no free slots, need a new one.
+
+                // The bits outside of the index are left zeroed: free slot bit is false, and the generation is zero.
+                ret_key.raw_value = state.slots.size();
+                if (ret_key.raw_value & ~detail::asynckey_index_mask)
+                {
+                    // How did you get an index so large?
+                    assert(false);
+                    error_string = "Too many streams inserted into an async manager.";
+                    return {};
+                }
+
+                slot = &state.slots.emplace_back();
+                #ifdef _WIN32
+                // Store the generation counter, which is zero. Not storing any index.
+                // Below we also add the stream kind there.
+                slot->key_and_data.raw_value = 0;
+                #else
+                #error need dense index here
+                #endif
+
+                // This can't really be lazy. We'll need it to exist on the first read/write operation, even if it ends up not being delayed.
+                // So no point in being lazy with this.
+                slot->stable = std::make_unique<Slot::Stable>();
+            }
+
+            // Write the slot kind. This also marks the slot as non-free
+            assert(slot->SlotIsFree()); // Check that those bits were zeroed before.
+            slot->key_and_data.raw_value |= stream_kind_bits;
+            ret_key.raw_value |= stream_kind_bits;
+
+            // Save the stream.
+            slot->stable->stream = std::move(stream);
+
+            // Create the IOCP on the first stream insertion.
+            // We could do something clever here and merge the branches, but it's easier not to.
+            if (!state.iocp_handle)
+            {
+                // Apparently the number of threads controls how many threads can poll the IOCP for completed tasks.
+                // It's not entirely clear from the docs, but apparently the first poll attaches the thread to the IOCP,
+                //   so other threads then can't poll it, even if the original thread is not actively doing it right now.
+                state.iocp_handle = CreateIoCompletionPort(slot->stable->stream.Handle(), nullptr, ret_key.raw_value, /*max num threads:*/1);
+
+                // Returns null on failure, not `INVALID_HANDLE_VALUE`.
+                if (!state.iocp_handle)
+                {
+                    assert(false);
+                    error_string = "`CreateIoCompletionPort()` failed to create IOCP: " + detail::WinApiErrorToString(GetLastError());
+                    return {};
+                }
+            }
+            else
+            {
+                // `NumberOfConcurrentThreads` (I'm passing `0` here) should be ignored here, since we passed a non-null `ExistingCompletionPort`.
+                HANDLE result = CreateIoCompletionPort(slot->stable->stream.Handle(), state.iocp_handle, ret_key.raw_value, 0);
+
+                if (!result)
+                {
+                    assert(false);
+                    error_string = "`CreateIoCompletionPort()` failed to add handle to an existing IOCP: " + detail::WinApiErrorToString(GetLastError());
+                    return {};
+                }
+
+                assert(result == state.iocp_handle);
+            }
+
+            // Check that neither the returned key nor `slot->key` have any weird bits set.
+            assert(!((slot->key_and_data.raw_value | ret_key.raw_value) & detail::asynckey_active_async_op_bit));
+
+            // Increment filled slot counter.
+            state.num_filled_slots++;
+
+            return ret_key;
+        }
+
         template <bool Read>
         [[nodiscard]] IoResult ReadOrWriteUnbuffered(
             BasicAsyncKey key,
@@ -6653,14 +6686,33 @@ namespace em::Proc
             // When the slot is filled, we ignore the index in this on Windows. And on POSIX it's a dense index.
             // Either way we do store the generation counter in here, and some extra bits.
             // When it's not filled, we use the index number for a free list. And also set a "slot is free" bit.
-            BasicAsyncKey key;
+            BasicAsyncKey key_and_data;
+
+            [[nodiscard]] bool SlotIsFree() const
+            {
+                return !(key_and_data.raw_value & detail::asynckey_stream_kind_mask);
+            }
+
+            // Make a user-facing description of this slot.
+            // We can't use `key_and_data` and have to pass the key as a parameter, because the `key_and_data` stored here isn't the actual
+            //   user-facing key, and stores a bunch of extra stuff.
+            [[nodiscard]] AsyncSlot ToPublicSlotDesc(BasicAsyncKey resulting_key) const
+            {
+                // The slot must not be free.
+                assert(!SlotIsFree());
+
+                return AsyncSlot{
+                    .key = resulting_key,
+                    .stream = &stable->stream,
+                };
+            }
 
             #ifdef _WIN32
             // Returns true if async operation currently runs on this slot. Unlike `IsAsyncOperationInProgress()`,
             //   this should update in real time.
             [[nodiscard]] bool IsAsyncOperationTrulyInProgress_Win() const
             {
-                if (!(key.raw_value & BasicAsyncKey::raw_value_active_async_op_bit))
+                if (!(key_and_data.raw_value & detail::asynckey_active_async_op_bit))
                     return false;
 
                 // This is basically what `HasOverlappedIoCompleted()` macro expands to, but using `std::atomic_ref` acquire load,
@@ -6674,7 +6726,7 @@ namespace em::Proc
             // Not doing it inside this function, because you can share this check between this function and `BlockUntilFinished_Win()`.
             void SendCancellation_Win()
             {
-                if (!(key.raw_value & BasicAsyncKey::raw_value_active_async_op_bit))
+                if (!(key_and_data.raw_value & detail::asynckey_active_async_op_bit))
                     return; // No operation in progress.
 
                 // Not checking `IsAsyncOperationTrulyInProgress_Win()`. See the comment on this function.
@@ -6722,16 +6774,14 @@ namespace em::Proc
 
             Slot &slot = state.slots[i];
 
-            if (slot.key.raw_value & BasicAsyncKey::raw_value_free_slot_bit)
-                return nullptr; // The slot is free.
+            // This is included in `detail::asynckey_stream_kind_mask` below, so this is only an assert.
+            assert(!slot.SlotIsFree());
 
-            if (
-                (slot.key.raw_value & BasicAsyncKey::raw_value_generation_counter_mask) !=
-                (key.raw_value & BasicAsyncKey::raw_value_generation_counter_mask)
-            )
-            {
-                return nullptr; // Generation counter mismatch.
-            }
+            // Those bits must be equal in the key and in the slot.
+            static constexpr std::uintptr_t compared_bits = detail::asynckey_generation_counter_mask | detail::asynckey_stream_kind_mask;
+
+            if ((slot.key_and_data.raw_value & compared_bits) != (key.raw_value & compared_bits))
+                return nullptr; // Generation counter mismatch, or stream kind mismatch.
 
             return &slot;
         }
@@ -6744,12 +6794,12 @@ namespace em::Proc
         {
             std::vector<Slot> slots;
 
-            // The index of one of free slots in `slots`, or `BasicAsyncKey::raw_value_index_mask` (all ones in the index bits) if
+            // The index of one of free slots in `slots`, or `detail::asynckey_index_mask` (all ones in the index bits) if
             //   all slots are filled (then we'll grow `slots` to add more free slots).
-            // When this is not `raw_value_index_mask`, there's a free list of slots involved (using the index bits in slots,
-            //   with the last one in the chain having those bits set to all ones, i.e. this `raw_value_index_mask`).
+            // When this is not `detail::asynckey_index_mask`, there's a free list of slots involved (using the index bits in slots,
+            //   with the last one in the chain having those bits set to all ones, i.e. this `detail::asynckey_index_mask`).
             // The type here matches the type of `BasicAsyncKey::raw_value`.
-            std::uintptr_t free_slot_index = BasicAsyncKey::raw_value_index_mask;
+            std::uintptr_t free_slot_index = detail::asynckey_index_mask;
 
             // How many slots are filled? Between 0 and `slots.size()` inclusive.
             std::size_t num_filled_slots = 0;
