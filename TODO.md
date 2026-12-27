@@ -4,11 +4,15 @@ Should `AsyncManager::{ReadUnbuffered,WriteUnbuffered}` also return a stream poi
 
 
 
+Exception safety review?
+
 Function to apply all process settings at once, to be called at startup.
 Do we still want to remove the error messageboxes?
 
 
-Document that when pipe2 is missing on posix, the pipe creation is racy
+Document racy scenarios:
+    When pipe2 is missing on posix (MacOS before 27)
+    `AsyncProcessStream` when `MiscParams::inherit_handles == all_handles`
 
 Tests:
     environment

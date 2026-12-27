@@ -10,17 +10,22 @@ int main(int, char **argv)
     em::Proc::MakePipe(params.stream_stdout, out);
     em::Proc::MakePipe(params.stream_stderr, err);
 
-    em::Proc::Process proc = std::move(params);
+    em::Proc::AsyncProcessStream proc_stream;
+    em::Proc::Process proc(std::move(params), &proc_stream);
     proc.ThrowError();
 
     em::Proc::AsyncManager m;
     em::Proc::AsyncInputKey out_key = m.Add(std::move(out));
     em::Proc::AsyncInputKey err_key = m.Add(std::move(err));
+    em::Proc::AsyncProcessStreamResult proc_res = m.AddProcessStream(std::move(proc_stream));
+    if (proc_res)
+        proc_res.stream->ThrowError();
     m.ThrowError();
 
-    std::string stream_names[2];
+    std::string stream_names[3];
     stream_names[out_key.Index()] = "stdout";
     stream_names[err_key.Index()] = "stderr";
+    stream_names[proc_res.key.Index()] = "proc";
 
     char stream_buffers[2][5];
     std::size_t stream_positions[2]{};
@@ -79,7 +84,8 @@ int main(int, char **argv)
             HandleStream(e.GetInputKey());
             break;
           case em::Proc::AsyncIoResult::end_of_stream:
-            FlushStream(e.GetInputKey());
+            if (auto inp = e.GetInputKey())
+                FlushStream(inp);
             std::cout << stream_names[e.key.Index()] << " async EOF\n";
             m.Remove(e.key);
             break;

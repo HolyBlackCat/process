@@ -1025,9 +1025,9 @@ namespace em::Proc
 
     // A base class that stores an optional error string.
     // Primarily for internal use. A lot of our classes inherit from this.
-    // NOTE: When inheriting from this, you probably want to inherit ctors: `using StoresErrorMessage::StoresErrorMessage;`.
+    // NOTE: When inheriting from this, you probably want to inherit ctors: `using MaybeErrorMessage::MaybeErrorMessage;`.
     // NOTE: When inheriting from this, if you override the move constructors, don't forget to move the message too!
-    class StoresErrorMessage
+    class MaybeErrorMessage
     {
       protected:
         // You can assign to this directly if you prefer.
@@ -1035,18 +1035,18 @@ namespace em::Proc
 
       public:
         // Stores no error.
-        [[nodiscard]] constexpr StoresErrorMessage() {}
+        [[nodiscard]] constexpr MaybeErrorMessage() {}
 
         // Stores an error message.
-        [[nodiscard]] StoresErrorMessage(TagErrorMessage, std::string error_string) : error_string(std::move(error_string)) {}
+        [[nodiscard]] MaybeErrorMessage(TagErrorMessage, std::string error_string) : error_string(std::move(error_string)) {}
 
         // Copyable and movable. Moved-from instances are guaranteed to not retain errors.
 
-        [[nodiscard]] StoresErrorMessage(const StoresErrorMessage &) = default;
-        [[nodiscard]] StoresErrorMessage(StoresErrorMessage &&other) noexcept : error_string(std::move(other.error_string)) {other.error_string = {};}
+        [[nodiscard]] MaybeErrorMessage(const MaybeErrorMessage &) = default;
+        [[nodiscard]] MaybeErrorMessage(MaybeErrorMessage &&other) noexcept : error_string(std::move(other.error_string)) {other.error_string = {};}
 
-        StoresErrorMessage &operator=(const StoresErrorMessage &) = default;
-        StoresErrorMessage &operator=(StoresErrorMessage &&other) noexcept
+        MaybeErrorMessage &operator=(const MaybeErrorMessage &) = default;
+        MaybeErrorMessage &operator=(MaybeErrorMessage &&other) noexcept
         {
             if (&other != this) // I know this check isn't required, but it's more sane this way.
             {
@@ -1239,19 +1239,6 @@ namespace em::Proc
         error,
     };
 
-    // A subset of `IoResult` that you can get from async events.
-    enum class AsyncIoResult
-    {
-        // Managed to read or write some bytes. See `AsyncEvent::num_bytes` for how many (on other result values it will be zero).
-        ok,
-
-        // The stream was disconnected while we were waiting. Zero bytes processed.
-        end_of_stream,
-
-        // Something broke, call `ErrorMessage()` on the stream for more details.
-        error,
-    };
-
     [[nodiscard]] inline const char *to_string(IoResult result)
     {
         switch (result)
@@ -1265,6 +1252,19 @@ namespace em::Proc
         assert(false && "Invalid enum.");
         return "??";
     }
+
+    // A subset of `IoResult` that you can get from async events.
+    enum class AsyncIoResult
+    {
+        // Managed to read or write some bytes. See `AsyncEvent::num_bytes` for how many (on other result values it will be zero).
+        ok,
+
+        // The stream was disconnected while we were waiting. Zero bytes processed.
+        end_of_stream,
+
+        // Something broke, call `ErrorMessage()` on the stream for more details.
+        error,
+    };
 
     [[nodiscard]] inline const char *to_string(AsyncIoResult result)
     {
@@ -1291,6 +1291,7 @@ namespace em::Proc
         // Call this if a read/write operation returned failure, pass `GetLastError()`.
         // Returns the meaning of the `error` argument.
         // Or returns `IoResult::error` if something actually went wrong. Then use `detail::WinApiErrorToString(error)`.
+        // For the purposes of `is_read`, operations on process streams count as read.
         template <ReadWriteAsyncKind Kind, typename EnumType = std::conditional_t<Kind == ReadWriteAsyncKind::finishing_async, AsyncIoResult, IoResult>>
         [[nodiscard]] EnumType ReadWriteErrorToResult(bool is_read, DWORD error)
         {
@@ -1348,6 +1349,7 @@ namespace em::Proc
         // Pass `starting_async_op = true` when starting a potentially async operation. Pass false when starting a sync operation,
         //   or when processing events from an IOCP.
         // If this returns `IoResult::error`, then we didn't expect zero bytes and you should store an error message in your stream.
+        // For the purposes of `is_read`, operations on process streams count as read.
         template <ReadWriteAsyncKind Kind, typename EnumType = std::conditional_t<Kind == ReadWriteAsyncKind::finishing_async, AsyncIoResult, IoResult>>
         EnumType ReadWriteZeroBytesToResult(bool is_read)
         {
@@ -1398,7 +1400,7 @@ namespace em::Proc
     };
 
     // A base class for files, pipes, etc.
-    class BasicIoStream : public StoresErrorMessage
+    class BasicIoStream : public MaybeErrorMessage
     {
       public:
         #ifdef _WIN32
@@ -1427,7 +1429,7 @@ namespace em::Proc
       public:
         [[nodiscard]] constexpr BasicIoStream() {}
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
         // Takes ownership of an existing handle. Mainly for internal use.
         [[nodiscard]] BasicIoStream(TagTakeOwnership, handle_t handle)
@@ -1451,7 +1453,7 @@ namespace em::Proc
         }
 
         [[nodiscard]] BasicIoStream(BasicIoStream &&other) noexcept
-            : StoresErrorMessage(std::move(other)),
+            : MaybeErrorMessage(std::move(other)),
             state(std::move(other.state))
         {
             other.state = {};
@@ -1459,7 +1461,7 @@ namespace em::Proc
 
         BasicIoStream &operator=(BasicIoStream other) noexcept
         {
-            std::swap(static_cast<StoresErrorMessage &>(*this), static_cast<StoresErrorMessage &>(other));
+            std::swap(static_cast<MaybeErrorMessage &>(*this), static_cast<MaybeErrorMessage &>(other));
             std::swap(state, other.state);
             return *this;
         }
@@ -1950,6 +1952,12 @@ namespace em::Proc
 
     // Async output stream.
     class AsyncOutputStream : public BasicAsyncIoStream
+    {
+        using BasicAsyncIoStream::BasicAsyncIoStream;
+    };
+
+    // A fake async stream that you can wait on get notified when a process terminates.
+    class AsyncProcessStream : public BasicAsyncIoStream
     {
         using BasicAsyncIoStream::BasicAsyncIoStream;
     };
@@ -3375,7 +3383,7 @@ namespace em::Proc
         // The global `posix_spawnattr_t` instance.
         // We currently don't need to customize it per process.
 
-        class PosixSpawnAttr : public StoresErrorMessage
+        class PosixSpawnAttr : public MaybeErrorMessage
         {
             struct State
             {
@@ -3447,7 +3455,7 @@ namespace em::Proc
             }
 
             [[nodiscard]] PosixSpawnAttr(PosixSpawnAttr &&other) noexcept
-                : StoresErrorMessage(std::move(other)),
+                : MaybeErrorMessage(std::move(other)),
                 state(std::move(other.state))
             {
                 other.state = {};
@@ -3455,7 +3463,7 @@ namespace em::Proc
 
             PosixSpawnAttr &operator=(PosixSpawnAttr other) noexcept
             {
-                std::swap(static_cast<StoresErrorMessage &>(*this), static_cast<StoresErrorMessage &>(other));
+                std::swap(static_cast<MaybeErrorMessage &>(*this), static_cast<MaybeErrorMessage &>(other));
                 std::swap(state, other.state);
                 return *this;
             }
@@ -3650,12 +3658,12 @@ namespace em::Proc
     using CommandVec = std::vector<MaybeOwningNativeString>;
 
     // A part of parameters of a process. Stores the command line of a process being created.
-    class Command : public StoresErrorMessage
+    class Command : public MaybeErrorMessage
     {
       public:
         [[nodiscard]] constexpr Command() {}
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
         #ifdef _WIN32
         // How to handle special symbols in CMD and batch arguments.
@@ -3892,13 +3900,13 @@ namespace em::Proc
     };
 
     // A part of parameters of a process. Stores the environment variables.
-    class Environment : public StoresErrorMessage
+    class Environment : public MaybeErrorMessage
     {
       public:
         // Only this constructor means keeping the environment variables of the parent process.
         [[nodiscard]] constexpr Environment() {}
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
         // Set the environment variables. This overrides all variables. Use `CurrentEnv()` to get the variables of the current process, if you only want to modify some.
         // If this is not called, the default behavior is to use the variables of the current process, reading them right when starting the new process (not when constructing `Params`).
@@ -4133,12 +4141,12 @@ namespace em::Proc
 
     // A part of parameters of a process. Stores misc stuff that doesn't fit anywhere else, including IO redirects.
     // This is move-only because of the stored IO streams.
-    class MiscParams : public StoresErrorMessage
+    class MiscParams : public MaybeErrorMessage
     {
       public:
         [[nodiscard]] constexpr MiscParams() {}
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
         // This causes us to immediately release the process handle after starting it, so you can't get its exit code, and can't wait for it to terminate, and don't have to wait for it to terminate in the destructor.
         // Also does a few things to separate the child process from the parent.
@@ -4206,13 +4214,13 @@ namespace em::Proc
     };
 
     // A baked form of `MiscParams`. This is move-only.
-    class BakedMiscParams : public StoresErrorMessage
+    class BakedMiscParams : public MaybeErrorMessage
     {
       public:
         [[nodiscard]] constexpr BakedMiscParams() {}
 
         // Not movable, because we statically allocate some buffers on Windows (see `State` below for details).
-        // If you ever decide to make it movable, don't forget to also move the `StoresErrorMessage` base.
+        // If you ever decide to make it movable, don't forget to also move the `MaybeErrorMessage` base.
         BakedMiscParams(const BakedMiscParams &) = delete;
         BakedMiscParams &operator=(const BakedMiscParams &) = delete;
 
@@ -4228,7 +4236,7 @@ namespace em::Proc
         }
 
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
         [[nodiscard]] BakedMiscParams(MiscParams &&params)
             : BakedMiscParams() // Call destructor on throw.
@@ -5140,364 +5148,84 @@ namespace em::Proc
 
     // A single subprocess.
     // For this class specifically, `HasError() == true` should normally imply that it doesn't own a process instance.
-    class Process : public StoresErrorMessage
+    class Process : public MaybeErrorMessage
     {
       public:
         [[nodiscard]] constexpr Process() {}
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
-        // The high-level constructor taking the parameter struct. The params aren't copyable.
-        [[nodiscard]] Process(Params &&params)
-            : Process(std::move(params.command), params.env, BakedMiscParams(std::move(params)))
+        // The high-level constructor taking the parameters struct. The params aren't copyable.
+        // If `out_proc_stream` is specified, it receives a token that you can give to `AsyncManager` to get notified when the process exits. If
+        //   the process fails to start, `*out_proc_stream` receives an error string instead. Either way, the existing contents are lost.
+        // But even if the process starts successfully, `*out_proc_stream` can still fail to get created and can hold an error.
+        [[nodiscard]] Process(Params &&params, AsyncProcessStream *out_proc_stream = nullptr)
+            : Process(std::move(params.command), params.env, std::move(static_cast<MiscParams &>(params)), out_proc_stream)
         {}
 
-        // The low-level constructor from separate parameter classes.
-        // This has two versions: taking `const Command &` and `Command &&`. On Windows, the command is consumed by starting the process,
+        // The low-level constructors from separate parameter classes.
+        // This has two variants: taking `const Command &` and `Command &&`. On Windows, the command is consumed by starting the process,
         //   so there if you don't move it, it has to be copied. (Copying the whole `Command` is not entirely optimal,
         //   since the executable name is not consumed but we copy it anyway, but I don't see a good solution to this. Who cares anyway.)
+        // Each of those has a version that can output `AsyncProcessStream`, and one that can't. The ones that can have to take
+        //   unbaked `MiscParams`, since on some platforms `AsyncProcessStream` is implemented as a dummy pipe that we have to insert into
+        //   `MiscParams::inherit_handles` before it's baked.
+
+        [[nodiscard]] Process(const Command  &command, const Environment &env, const BakedMiscParams &misc) {Init(Command(command), env, misc);}
+        [[nodiscard]] Process(      Command &&command, const Environment &env, const BakedMiscParams &misc) {Init(std::move(command), env, misc);}
 
         #ifdef _WIN32
-        [[nodiscard]] Process(const Command &command, const Environment &env, const BakedMiscParams &misc)
-            : Process(Command(command), env, misc)
+        [[nodiscard]] Process(const Command &command, const Environment &env, MiscParams &&misc, AsyncProcessStream *out_proc_stream = nullptr)
+            : Process(Command(command), env, std::move(misc), out_proc_stream)
         {}
 
-        [[nodiscard]] Process(Command &&command, const Environment &env, const BakedMiscParams &misc)
+        [[nodiscard]] Process(Command &&command, const Environment &env, MiscParams &&misc, AsyncProcessStream *out_proc_stream = nullptr)
         #else
-        [[nodiscard]] Process(Command &&command, const Environment &env, const BakedMiscParams &misc)
-            : Process(command, env, misc)
+        // This overload on POSIX is kinda unnecessary (and the one without the stream parameter above too).
+        // Adding it just in case, for consistency with Windows.
+        [[nodiscard]] Process(Command &&command, const Environment &env, MiscParams &&misc, AsyncProcessStream *out_proc_stream = nullptr)
+            : Process(command, env, std::move(misc), out_proc_stream)
         {}
 
-        [[nodiscard]] Process(const Command &command, const Environment &env, const BakedMiscParams &misc)
+        [[nodiscard]] Process(const Command &command, const Environment &env, MiscParams &&misc, AsyncProcessStream *out_proc_stream = nullptr)
         #endif
         {
-            // Mark as background process before doing anything else, so that this information is not lost on error.
-            if (misc.ShouldDetach())
-                state.exit_reason = Proc::ExitReason(Proc::ExitReason::Detached{});
+            // Create the dummy pipe if needed.
 
-            // Then check for errors in parameters.
-            if (command.HasError())
+            // This is outside of the `if` in case `misc.inherit_handles == all_handles`.
+            // Then we don't move the contents into `inherit_handles`, and this has to stay alive until the process starts.
+            OutputStream child_pipe;
+            if (out_proc_stream)
             {
-                error_string = "Bad command: " + command.ErrorMessage();
-                return;
-            }
-            if (env.HasError())
-            {
-                error_string = "Bad environment: " + env.ErrorMessage();
-                return;
-            }
-            if (misc.HasError())
-            {
-                error_string = "Bad parameters: " + misc.ErrorMessage();
-                return;
-            }
+                *out_proc_stream = {};
 
-
-            #ifdef _WIN32
-            wchar_t *command_ptr = command.ResultingCommand_Win();
-
-            const wchar_t *executable_ptr = nullptr;
-            if (const auto &opt = command.ResultingExecutable())
-                executable_ptr = opt->GetPointer();
-
-            if (!command_ptr && !executable_ptr)
-            {
-                // WinAPI needs at least one.
-                error_string = "No command and no executable path specified for process.";
-                return;
-            }
-
-            const wchar_t *working_dir_ptr = nullptr;
-            if (const auto &opt = misc.ResultingWorkingDir_Win())
-                working_dir_ptr = opt->GetPointer();
-
-            STARTUPINFOEXW startup_info{};
-
-            // The attribute list is a mutable pointer, but I don't think starting the process can actually modify it, so here I `const_cast`.
-            // Since `BakedMiscParams` can use a small buffer optimization for it, this function itself can't be `const`.
-            if (auto attrs = const_cast<BakedMiscParams &>(misc).ResultingProcessAttributeList_Win())
-            {
-                startup_info.StartupInfo.cb = sizeof(startup_info);
-                startup_info.lpAttributeList = attrs;
-            }
-            else
-            {
-                // I'm not sure if I'm allowed to pass a null `lpAttributeList` or not. It's easier to just set `cb` to the size of the non-`EX` part, the `STARTUPINFOW`. That will prevent the attribute list pointer from being passed.
-                startup_info.StartupInfo.cb = sizeof(startup_info.StartupInfo);
-            }
-
-            // IO streams.
-            // Here we could avoid passing `STARTF_USESTDHANDLES`, which would enable some defaults, but I might as well do that myself when determining the handles when baking the parameters.
-            // I don't think there's any benefit to special-casing not passing those here when all the streams match the default values.
-            startup_info.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
-            startup_info.StartupInfo.hStdInput = misc.ResultingStdinHandle_Win();
-            startup_info.StartupInfo.hStdOutput = misc.ResultingStdoutHandle_Win();
-            startup_info.StartupInfo.hStdError = misc.ResultingStderrHandle_Win();
-
-            struct ProcInfoGuard
-            {
-                PROCESS_INFORMATION value{};
-
-                ~ProcInfoGuard()
+                AsyncInputStream our_pipe;
+                if (!MakePipe(child_pipe, our_pipe, Inherit::always, Inherit::no))
                 {
-                    // Not sure if the validity checks are needed. The manual doesn't say anything about allowing invalid handles, so probably needed.
-                    // Both null and `INVALID_HANDLE_VALUE` are invalid values.
-                    if (value.hProcess && value.hProcess != INVALID_HANDLE_VALUE)
-                        CloseHandle(value.hProcess);
-                    if (value.hThread && value.hThread != INVALID_HANDLE_VALUE)
-                        CloseHandle(value.hThread);
-                }
-            };
-            ProcInfoGuard proc_info;
-
-            // Here if `env_ptr` is not specified, WinAPI copies the environment of this process, which is exactly what we want.
-            bool ok = CreateProcessW(
-                executable_ptr,
-                command_ptr,
-                nullptr, // Process attributes.
-                nullptr, // Thread attributes.
-                true, // Inherit handles.
-                state.create_process_flags = (
-                    CREATE_UNICODE_ENVIRONMENT |
-                    // Why is this not inferred from the value of `cb` I have no idea.
-                    (EXTENDED_STARTUPINFO_PRESENT * (startup_info.StartupInfo.cb == sizeof(startup_info))) |
-                    // Custom user flags, including the console mode.
-                    misc.ResultingProcessFlags_Win()
-                ),
-                // It's mildly sus that `env_ptr` needs a `const_cast`. The function parameter is of type `void *`. Unlike for the command line, the documentation (at https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
-                //   doesn't say that the environment is clobbered, so I think the `const_cast` is fine.
-                const_cast<wchar_t *>(env.ResultingEnvironment_Win()),
-                working_dir_ptr,
-                &startup_info.StartupInfo,
-                &proc_info.value
-            );
-            if (!ok)
-            {
-                error_string = "Failed to start process: " + detail::WinApiErrorToString(GetLastError()); // This specific error message doesn't mention the function name, since it happens often and is considered user-facing.
-                return;
-            }
-
-            // Get the pid.
-            state.pid = proc_info.value.dwProcessId;
-            // Main thread id too.
-            state.main_thread_id = proc_info.value.dwThreadId;
-
-            // Lastly, for non-background processes, preserve the handle.
-            if (!misc.ShouldDetach())
-                state.process_handle = std::exchange(proc_info.value.hProcess, INVALID_HANDLE_VALUE);
-
-            #else
-            // Check `SIGCHLD` if not disabled in the settings. Need to do it somewhere, why not here.
-            if (const auto &error = detail::MaybeCheckSigchldOnce())
-            {
-                error_string = *error;
-                return;
-            }
-
-            // Note the `const_cast` here. It's needed because the POSIX API takes `char *const *` instead of `const char *const *`, because the C pointer conversion rules are more strict than the C++ ones,
-            //   and they figured it would be more convenient. They don't actually modify those strings.
-            // Similarly for `env_ptr` below.
-            char **command_ptr = const_cast<char **>(command.ResultingCommand_Posix());
-            if (!command_ptr)
-            {
-                // We check it here, because we sometimes use `command_ptr[0]` below and `command_ptr` better not be null.
-                error_string = "Null `argv` specified for process.";
-                return;
-            }
-            if (!command_ptr[0])
-            {
-                // We check it here, because we sometimes use `command_ptr[0]` below and the array better not be empty.
-                error_string = "Empty `argv` specified for process.";
-                return;
-            }
-
-            const detail::PosixSpawnAttr &spawn_attr_holder = detail::CommonPosixSpawnAttr();
-            if (spawn_attr_holder.HasError())
-            {
-                error_string = "Bad `posix_spawnattr_t`: " + spawn_attr_holder.ErrorMessage();
-                return;
-            }
-            // Calling it here rather than after `vfork()`, just in case.
-            const posix_spawnattr_t *spawn_attr = &spawn_attr_holder.Underlying();
-
-            // This can be null.
-            const posix_spawn_file_actions_t *spawn_fa_opt = misc.ResultingFileActions_Posix();
-
-
-            // See `command_ptr` above for why we `const_cast` here and why it's safe.
-            char *const *env_ptr = const_cast<char *const *>(env.ResultingEnvironment_Posix());
-            if (!env_ptr)
-                env_ptr = detail::GetEnviron(); // User didn't override the environment, get the current one.
-
-            const char *executable_ptr = nullptr;
-            if (const auto &opt = command.ResultingExecutable())
-                executable_ptr = opt->GetPointer();
-            if (!executable_ptr)
-                executable_ptr = command_ptr[0]; // Unlike on Windows, the executable name can't be null, or the child process segfaults on start.
-
-            if (misc.ShouldDetach())
-            {
-                // This is similar to what SDL does. Except they don't block signals.
-
-                // First, temporarily disable signals so their handlers don't run in the forked process. Would be especially weird with `vfork()`.
-                struct SignalGuard
-                {
-                    bool error = false;
-                    Process *self;
-
-                    sigset_t old_sigmask{};
-                    sigset_t new_sigmask{};
-
-                    SignalGuard(Process &new_self)
-                        : self(&new_self)
-                    {
-                        // Set the new mask to all ones.
-                        if (sigfillset(&new_sigmask))
-                        {
-                            self->error_string = std::string("`sigfillset()` failed: ") + std::strerror(errno) + '.';
-                            error = true;
-                            return;
-                        }
-
-                        // Disable all signals. (Enabled bits in the mask mean disabled signals.)
-
-                        // In theory, this is a thread-safe version of `sigprocmask()`. In practice on glibc they seem to do the exact same thing, so we could use either one.
-                        // `pthread_sigmask()` looks more correct to me, but if it causes portability issues, we could replace it with `sigprocmask()`.
-                        // It seems this works fine even without `-pthread`, on glibc at least.
-                        // NOTE: Their API is slightly different. `pthread_sigmask()` returns the error code on failure, while `sigprocmask()` returns -1 on failure and writes to `errno`.
-                        if (int sigmask_status = pthread_sigmask(SIG_SETMASK, &new_sigmask, &old_sigmask); sigmask_status < 0)
-                        {
-                            self->error_string = std::string("`pthread_sigmask()` failed to disable signals before forking: ") + std::strerror(sigmask_status) + '.';
-                            error = true;
-                            return;
-                        }
-                    }
-
-                    SignalGuard(const SignalGuard &) = delete;
-                    SignalGuard &operator=(const SignalGuard &) = delete;
-
-                    void Finish() noexcept
-                    {
-                        if (!self)
-                            return;
-
-                        if (int sigmask_status = pthread_sigmask(SIG_SETMASK, &old_sigmask, nullptr); sigmask_status < 0)
-                        {
-                            self->error_string = std::string("`pthread_sigmask()` failed to restore signals after forking: ") + std::strerror(sigmask_status) + '.';
-                            error = true;
-                            return;
-                        }
-
-                        self = nullptr;
-                    }
-
-                    ~SignalGuard()
-                    {
-                        Finish();
-                    }
-                };
-                SignalGuard signal_guard(*this);
-                if (signal_guard.error)
-                    return;
-
-                #ifdef __APPLE__ // SDL says:  Apple has vfork marked as deprecated and (as of macOS 10.12) is almost identical to calling fork() anyhow.
-                const pid_t pid = fork();
-                const char *fork_error_prefix = "`fork()` failed: ";
-                #else
-                // `vfork` makes us share memory with the parent (unless implemented as `fork`), which means we must be extra careful to not touch anything. See manual: https://linux.die.net/man/3/vfork
-                const pid_t pid = vfork();
-                const char *fork_error_prefix = "`vfork()` failed: ";
-                #endif
-                switch (pid)
-                {
-                  case -1:
-                    // Forking failed.
-                    error_string = std::string(fork_error_prefix) + std::strerror(errno) + '.';
-                    return;
-
-                  case 0:
-                    // Forking successful, we're in the new process.
-
-                    // SDL says this detaches us from the original terminal. This creates a new "session" and makes this process its owner: https://linux.die.net/man/2/setsid
-                    setsid();
-
-                    // If we `vfork()`ed, it's theoretically unsafe to touch any memory of the parent process, and we touch `state.pid` here.
-                    // But the worst that can happen (if `vfork` is implemented as `fork`) is that `state.pid` doesn't propagate to the parent and remains zero there.
-
-                    // Note the use of `_exit()` as opposed to `std::exit()`.
-                    // `vfork` manual says we must use this specific function.
-
-                    // It's technically undefined `posix_spawnp()` in `vfork()` (it's not in the list of allowed functions), but SDL does it anyway, and it seems to be fine in practice.
-
-                    // See the other call to `posix_spawnp()` below for more helpful comments.
-                    _exit(posix_spawnp(&state.pid, executable_ptr, spawn_fa_opt, spawn_attr, command_ptr, env_ptr));
-
-                  default:
-                    // Firstly, allow signals again.
-                    // Don't check `signal_guard.error` here though! I don't want to leak the process handle because of it.
-                    signal_guard.Finish();
-
-                    // Check the exit code of the direct child process. Also must call it to clean it up, otherwise it remains as a zombie.
-                    // Note `pid` here, not `state.pid`.
-                    // `waitpid` can wait for some other things than process termination, but it seems all of that is opt-in via the flags parameter, and by default it only waits for termination.
-                    int status = -1;
-                    if (waitpid(pid, &status, 0) < 0)
-                    {
-                        error_string = std::string("`waitpid()` failed: ") + std::strerror(errno) + '.';
-                        return;
-                    }
-
-                    // Analyze the exit status of the child.
-                    if (WIFEXITED(status)) // Did the process exit normally? Regardless of the exit code.
-                    {
-                        if (int exit_code = WEXITSTATUS(status))
-                        {
-                            // We use the exit code to propagate the error code from `posix_spawnp` above.
-                            error_string = std::string("Failed to start process: ") + std::strerror(exit_code) + '.'; // This specific error message doesn't mention the function name, since it happens often and is considered user-facing.
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        error_string = "Forked process exited abnormally. Status integer: " + std::to_string(status);
-                        return;
-                    }
-
-                    // Lastly, check `signal_guard` for errors.
-                    // Do this after cleaning up the child process handle.
-                    if (signal_guard.error)
-                        return;
-
-                    break;
-                }
-            }
-            else
-            {
-                // Not a background process, just call `posix_spawnp()` normally.
-
-                // The manual doesn't mention `posix_spawnp` setting `errno`. It still does at least in glibc, but it's more correct to use the return value.
-
-                // Note the `const_cast` here and on `env_ptr` above. It's needed because the POSIX API takes `char *const *` instead of `const char *const *`, because the C pointer conversion rules are more strict than the C++ ones,
-                //   and they figured it would be more convenient. They don't actually modify those strings.
-
-                // Note that here the second parameter can't be null. If we don't have a custom executable name, we have to pass `argv[0]` ourselves, or the child will segfault.
-
-                if (int error = posix_spawnp(&state.pid, executable_ptr, spawn_fa_opt, spawn_attr, command_ptr, env_ptr))
-                {
-                    error_string = std::string("Failed to start process: ") + std::strerror(error) + '.'; // This specific error message doesn't mention the function name, since it happens often and is considered user-facing.
+                    error_string = "Failed to create a helper pipe to track the process state: " + child_pipe.ErrorMessage();
                     return;
                 }
 
-                state.owns_pid = true;
+                out_proc_stream->BasicAsyncIoStream::operator=(std::move(our_pipe));
+
+                // If we're inheriting individual handles (as opposed to all), inherit the dummy pipe.
+                // If not, it'll get inherited as a part of all handles. That's why `child_pipe` is outside of scope of this `if`.
+                if (auto opt = std::get_if<InheritedHandlesSet>(&misc.inherit_handles))
+                    opt->insert(std::move(child_pipe));
             }
 
-            assert(state.pid);
-            #endif
+            // Start the process.
+            // Moving the `command` here is a no-op on POSIX, where it's a `const Command &` here.
+            Init(std::move(command), env, std::move(misc));
+
+            // If the process failed to start, also store the resulting error in the dummy pipe.
+            if (out_proc_stream && HasError())
+                *out_proc_stream = {error_message, "Process failed to start: " + ErrorMessage()};
         }
 
         // This is move-only.
         [[nodiscard]] Process(Process &&other) noexcept
-            : StoresErrorMessage(std::move(other)),
+            : MaybeErrorMessage(std::move(other)),
             state(std::move(other.state))
         {
             other.state = {};
@@ -5505,7 +5233,7 @@ namespace em::Proc
 
         Process &operator=(Process other) noexcept
         {
-            std::swap(static_cast<StoresErrorMessage &>(*this), static_cast<StoresErrorMessage &>(other));
+            std::swap(static_cast<MaybeErrorMessage &>(*this), static_cast<MaybeErrorMessage &>(other));
             std::swap(state, other.state);
             return *this;
         }
@@ -5890,6 +5618,343 @@ namespace em::Proc
         }
 
       private:
+        // Creates the process.
+        // The only thing the constructor adds to this is optionally creating the async stream to track the process.
+        // It's isolated to the constructor because it makes it easier to duplicate the error message into that stream on failure.
+        void Init(
+            #ifdef _WIN32
+            Command &&command,
+            #else
+            const Command &command,
+            #endif
+            const Environment &env,
+            const BakedMiscParams &misc
+        )
+        {
+            // Mark as background process before doing anything else, so that this information is not lost on error.
+            if (misc.ShouldDetach())
+                state.exit_reason = Proc::ExitReason(Proc::ExitReason::Detached{});
+
+            // Then check for errors in parameters.
+            if (command.HasError())
+            {
+                error_string = "Bad command: " + command.ErrorMessage();
+                return;
+            }
+            if (env.HasError())
+            {
+                error_string = "Bad environment: " + env.ErrorMessage();
+                return;
+            }
+            if (misc.HasError())
+            {
+                error_string = "Bad parameters: " + misc.ErrorMessage();
+                return;
+            }
+
+
+            #ifdef _WIN32
+            wchar_t *command_ptr = command.ResultingCommand_Win();
+
+            const wchar_t *executable_ptr = nullptr;
+            if (const auto &opt = command.ResultingExecutable())
+                executable_ptr = opt->GetPointer();
+
+            if (!command_ptr && !executable_ptr)
+            {
+                // WinAPI needs at least one.
+                error_string = "No command and no executable path specified for process.";
+                return;
+            }
+
+            const wchar_t *working_dir_ptr = nullptr;
+            if (const auto &opt = misc.ResultingWorkingDir_Win())
+                working_dir_ptr = opt->GetPointer();
+
+            STARTUPINFOEXW startup_info{};
+
+            // The attribute list is a mutable pointer, but I don't think starting the process can actually modify it, so here I `const_cast`.
+            // Since `BakedMiscParams` can use a small buffer optimization for it, this function itself can't be `const`.
+            if (auto attrs = const_cast<BakedMiscParams &>(misc).ResultingProcessAttributeList_Win())
+            {
+                startup_info.StartupInfo.cb = sizeof(startup_info);
+                startup_info.lpAttributeList = attrs;
+            }
+            else
+            {
+                // I'm not sure if I'm allowed to pass a null `lpAttributeList` or not. It's easier to just set `cb` to the size of the non-`EX` part, the `STARTUPINFOW`. That will prevent the attribute list pointer from being passed.
+                startup_info.StartupInfo.cb = sizeof(startup_info.StartupInfo);
+            }
+
+            // IO streams.
+            // Here we could avoid passing `STARTF_USESTDHANDLES`, which would enable some defaults, but I might as well do that myself when determining the handles when baking the parameters.
+            // I don't think there's any benefit to special-casing not passing those here when all the streams match the default values.
+            startup_info.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            startup_info.StartupInfo.hStdInput = misc.ResultingStdinHandle_Win();
+            startup_info.StartupInfo.hStdOutput = misc.ResultingStdoutHandle_Win();
+            startup_info.StartupInfo.hStdError = misc.ResultingStderrHandle_Win();
+
+            struct ProcInfoGuard
+            {
+                PROCESS_INFORMATION value{};
+
+                ~ProcInfoGuard()
+                {
+                    // Not sure if the validity checks are needed. The manual doesn't say anything about allowing invalid handles, so probably needed.
+                    // Both null and `INVALID_HANDLE_VALUE` are invalid values.
+                    if (value.hProcess && value.hProcess != INVALID_HANDLE_VALUE)
+                        CloseHandle(value.hProcess);
+                    if (value.hThread && value.hThread != INVALID_HANDLE_VALUE)
+                        CloseHandle(value.hThread);
+                }
+            };
+            ProcInfoGuard proc_info;
+
+            // Here if `env_ptr` is not specified, WinAPI copies the environment of this process, which is exactly what we want.
+            bool ok = CreateProcessW(
+                executable_ptr,
+                command_ptr,
+                nullptr, // Process attributes.
+                nullptr, // Thread attributes.
+                true, // Inherit handles.
+                state.create_process_flags = (
+                    CREATE_UNICODE_ENVIRONMENT |
+                    // Why is this not inferred from the value of `cb` I have no idea.
+                    (EXTENDED_STARTUPINFO_PRESENT * (startup_info.StartupInfo.cb == sizeof(startup_info))) |
+                    // Custom user flags, including the console mode.
+                    misc.ResultingProcessFlags_Win()
+                ),
+                // It's mildly sus that `env_ptr` needs a `const_cast`. The function parameter is of type `void *`. Unlike for the command line, the documentation (at https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+                //   doesn't say that the environment is clobbered, so I think the `const_cast` is fine.
+                const_cast<wchar_t *>(env.ResultingEnvironment_Win()),
+                working_dir_ptr,
+                &startup_info.StartupInfo,
+                &proc_info.value
+            );
+            if (!ok)
+            {
+                error_string = "Failed to start process: " + detail::WinApiErrorToString(GetLastError()); // This specific error message doesn't mention the function name, since it happens often and is considered user-facing.
+                return;
+            }
+
+            // Get the pid.
+            state.pid = proc_info.value.dwProcessId;
+            // Main thread id too.
+            state.main_thread_id = proc_info.value.dwThreadId;
+
+            // Lastly, for non-background processes, preserve the handle.
+            if (!misc.ShouldDetach())
+                state.process_handle = std::exchange(proc_info.value.hProcess, INVALID_HANDLE_VALUE);
+
+            #else
+            // Check `SIGCHLD` if not disabled in the settings. Need to do it somewhere, why not here.
+            if (const auto &error = detail::MaybeCheckSigchldOnce())
+            {
+                error_string = *error;
+                return;
+            }
+
+            // Note the `const_cast` here. It's needed because the POSIX API takes `char *const *` instead of `const char *const *`, because the C pointer conversion rules are more strict than the C++ ones,
+            //   and they figured it would be more convenient. They don't actually modify those strings.
+            // Similarly for `env_ptr` below.
+            char **command_ptr = const_cast<char **>(command.ResultingCommand_Posix());
+            if (!command_ptr)
+            {
+                // We check it here, because we sometimes use `command_ptr[0]` below and `command_ptr` better not be null.
+                error_string = "Null `argv` specified for process.";
+                return;
+            }
+            if (!command_ptr[0])
+            {
+                // We check it here, because we sometimes use `command_ptr[0]` below and the array better not be empty.
+                error_string = "Empty `argv` specified for process.";
+                return;
+            }
+
+            const detail::PosixSpawnAttr &spawn_attr_holder = detail::CommonPosixSpawnAttr();
+            if (spawn_attr_holder.HasError())
+            {
+                error_string = "Bad `posix_spawnattr_t`: " + spawn_attr_holder.ErrorMessage();
+                return;
+            }
+            // Calling it here rather than after `vfork()`, just in case.
+            const posix_spawnattr_t *spawn_attr = &spawn_attr_holder.Underlying();
+
+            // This can be null.
+            const posix_spawn_file_actions_t *spawn_fa_opt = misc.ResultingFileActions_Posix();
+
+
+            // See `command_ptr` above for why we `const_cast` here and why it's safe.
+            char *const *env_ptr = const_cast<char *const *>(env.ResultingEnvironment_Posix());
+            if (!env_ptr)
+                env_ptr = detail::GetEnviron(); // User didn't override the environment, get the current one.
+
+            const char *executable_ptr = nullptr;
+            if (const auto &opt = command.ResultingExecutable())
+                executable_ptr = opt->GetPointer();
+            if (!executable_ptr)
+                executable_ptr = command_ptr[0]; // Unlike on Windows, the executable name can't be null, or the child process segfaults on start.
+
+            if (misc.ShouldDetach())
+            {
+                // This is similar to what SDL does. Except they don't block signals.
+
+                // First, temporarily disable signals so their handlers don't run in the forked process. Would be especially weird with `vfork()`.
+                struct SignalGuard
+                {
+                    bool error = false;
+                    Process *self;
+
+                    sigset_t old_sigmask{};
+                    sigset_t new_sigmask{};
+
+                    SignalGuard(Process &new_self)
+                        : self(&new_self)
+                    {
+                        // Set the new mask to all ones.
+                        if (sigfillset(&new_sigmask))
+                        {
+                            self->error_string = std::string("`sigfillset()` failed: ") + std::strerror(errno) + '.';
+                            error = true;
+                            return;
+                        }
+
+                        // Disable all signals. (Enabled bits in the mask mean disabled signals.)
+
+                        // In theory, this is a thread-safe version of `sigprocmask()`. In practice on glibc they seem to do the exact same thing, so we could use either one.
+                        // `pthread_sigmask()` looks more correct to me, but if it causes portability issues, we could replace it with `sigprocmask()`.
+                        // It seems this works fine even without `-pthread`, on glibc at least.
+                        // NOTE: Their API is slightly different. `pthread_sigmask()` returns the error code on failure, while `sigprocmask()` returns -1 on failure and writes to `errno`.
+                        if (int sigmask_status = pthread_sigmask(SIG_SETMASK, &new_sigmask, &old_sigmask); sigmask_status < 0)
+                        {
+                            self->error_string = std::string("`pthread_sigmask()` failed to disable signals before forking: ") + std::strerror(sigmask_status) + '.';
+                            error = true;
+                            return;
+                        }
+                    }
+
+                    SignalGuard(const SignalGuard &) = delete;
+                    SignalGuard &operator=(const SignalGuard &) = delete;
+
+                    void Finish() noexcept
+                    {
+                        if (!self)
+                            return;
+
+                        if (int sigmask_status = pthread_sigmask(SIG_SETMASK, &old_sigmask, nullptr); sigmask_status < 0)
+                        {
+                            self->error_string = std::string("`pthread_sigmask()` failed to restore signals after forking: ") + std::strerror(sigmask_status) + '.';
+                            error = true;
+                            return;
+                        }
+
+                        self = nullptr;
+                    }
+
+                    ~SignalGuard()
+                    {
+                        Finish();
+                    }
+                };
+                SignalGuard signal_guard(*this);
+                if (signal_guard.error)
+                    return;
+
+                #ifdef __APPLE__ // SDL says:  Apple has vfork marked as deprecated and (as of macOS 10.12) is almost identical to calling fork() anyhow.
+                const pid_t pid = fork();
+                const char *fork_error_prefix = "`fork()` failed: ";
+                #else
+                // `vfork` makes us share memory with the parent (unless implemented as `fork`), which means we must be extra careful to not touch anything. See manual: https://linux.die.net/man/3/vfork
+                const pid_t pid = vfork();
+                const char *fork_error_prefix = "`vfork()` failed: ";
+                #endif
+                switch (pid)
+                {
+                  case -1:
+                    // Forking failed.
+                    error_string = std::string(fork_error_prefix) + std::strerror(errno) + '.';
+                    return;
+
+                  case 0:
+                    // Forking successful, we're in the new process.
+
+                    // SDL says this detaches us from the original terminal. This creates a new "session" and makes this process its owner: https://linux.die.net/man/2/setsid
+                    setsid();
+
+                    // If we `vfork()`ed, it's theoretically unsafe to touch any memory of the parent process, and we touch `state.pid` here.
+                    // But the worst that can happen (if `vfork` is implemented as `fork`) is that `state.pid` doesn't propagate to the parent and remains zero there.
+
+                    // Note the use of `_exit()` as opposed to `std::exit()`.
+                    // `vfork` manual says we must use this specific function.
+
+                    // It's technically undefined `posix_spawnp()` in `vfork()` (it's not in the list of allowed functions), but SDL does it anyway, and it seems to be fine in practice.
+
+                    // See the other call to `posix_spawnp()` below for more helpful comments.
+                    _exit(posix_spawnp(&state.pid, executable_ptr, spawn_fa_opt, spawn_attr, command_ptr, env_ptr));
+
+                  default:
+                    // Firstly, allow signals again.
+                    // Don't check `signal_guard.error` here though! I don't want to leak the process handle because of it.
+                    signal_guard.Finish();
+
+                    // Check the exit code of the direct child process. Also must call it to clean it up, otherwise it remains as a zombie.
+                    // Note `pid` here, not `state.pid`.
+                    // `waitpid` can wait for some other things than process termination, but it seems all of that is opt-in via the flags parameter, and by default it only waits for termination.
+                    int status = -1;
+                    if (waitpid(pid, &status, 0) < 0)
+                    {
+                        error_string = std::string("`waitpid()` failed: ") + std::strerror(errno) + '.';
+                        return;
+                    }
+
+                    // Analyze the exit status of the child.
+                    if (WIFEXITED(status)) // Did the process exit normally? Regardless of the exit code.
+                    {
+                        if (int exit_code = WEXITSTATUS(status))
+                        {
+                            // We use the exit code to propagate the error code from `posix_spawnp` above.
+                            error_string = std::string("Failed to start process: ") + std::strerror(exit_code) + '.'; // This specific error message doesn't mention the function name, since it happens often and is considered user-facing.
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        error_string = "Forked process exited abnormally. Status integer: " + std::to_string(status);
+                        return;
+                    }
+
+                    // Lastly, check `signal_guard` for errors.
+                    // Do this after cleaning up the child process handle.
+                    if (signal_guard.error)
+                        return;
+
+                    break;
+                }
+            }
+            else
+            {
+                // Not a background process, just call `posix_spawnp()` normally.
+
+                // The manual doesn't mention `posix_spawnp` setting `errno`. It still does at least in glibc, but it's more correct to use the return value.
+
+                // Note the `const_cast` here and on `env_ptr` above. It's needed because the POSIX API takes `char *const *` instead of `const char *const *`, because the C pointer conversion rules are more strict than the C++ ones,
+                //   and they figured it would be more convenient. They don't actually modify those strings.
+
+                // Note that here the second parameter can't be null. If we don't have a custom executable name, we have to pass `argv[0]` ourselves, or the child will segfault.
+
+                if (int error = posix_spawnp(&state.pid, executable_ptr, spawn_fa_opt, spawn_attr, command_ptr, env_ptr))
+                {
+                    error_string = std::string("Failed to start process: ") + std::strerror(error) + '.'; // This specific error message doesn't mention the function name, since it happens often and is considered user-facing.
+                    return;
+                }
+
+                state.owns_pid = true;
+            }
+
+            assert(state.pid);
+            #endif
+        }
+
         void CheckOrWait(bool wait)
         {
             // Intentionally don't check `HasError()`. If something random has failed, we should still be able to `waitpid()` the process to clean it up.
@@ -6055,6 +6120,14 @@ namespace em::Proc
             )
             == std::uintptr_t(-1)
         );
+
+        #ifdef _WIN32
+        // When need to perform async reads on the dummy pipes that are used to track process termination.
+        // This variable is the target buffer for those reads.
+        inline char dummy_pipe_read_target;
+        #else
+        #error hmm
+        #endif
     }
 
     // When you add an IO stream to `AsyncManager`, you get this key in return, that can then be used to manipulate the stream inside of `AsyncManager`.
@@ -6082,6 +6155,8 @@ namespace em::Proc
         [[nodiscard]] bool IsInput() const {return (raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_input;}
         // Does this key point to an output stream?
         [[nodiscard]] bool IsOutput() const {return (raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_output;}
+        // Does this key point to a process stream?
+        [[nodiscard]] bool IsProcess() const {return (raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_process;}
 
         // Mainly for internal use.
         // This many higher bits in `raw_value` store the generation counter, while the rest are the index.
@@ -6108,14 +6183,22 @@ namespace em::Proc
     struct AsyncInputKey : BasicAsyncKey {}; // No constructors to inherit.
     // Represents an `AsyncOutputStream` stored in a `AsyncManager`.
     struct AsyncOutputKey : BasicAsyncKey {}; // No constructors to inherit.
+    // Represents a child process, for which `AsyncManager` will receive an event when it exits.
+    struct AsyncProcessKey : BasicAsyncKey {}; // No constructors to inherit.
 
     // Describes a single stream stored in an `AsyncManager`.
     struct AsyncSlot
     {
+        // Both fields should be null or not null at the same time.
+
         BasicAsyncKey key;
         const BasicAsyncIoStream *stream = nullptr;
 
-        [[nodiscard]] explicit operator bool() const {return bool(stream);}
+        [[nodiscard]] explicit operator bool() const
+        {
+            assert(bool(key) == bool(stream));
+            return bool(stream);
+        }
 
         // Downcasts the stored key to an input key. Returns falsey if this object doesn't refer to an input stream.
         [[nodiscard]] AsyncInputKey GetInputKey() const
@@ -6135,6 +6218,15 @@ namespace em::Proc
             ret.raw_value = key.raw_value;
             return ret;
         }
+        // Downcasts the stored key to a process key. Returns falsey if this object doesn't refer to a process stream.
+        [[nodiscard]] AsyncProcessKey GetProcessKey() const
+        {
+            if (!key.IsProcess())
+                return {};
+            AsyncProcessKey ret;
+            ret.raw_value = key.raw_value;
+            return ret;
+        }
 
         // Downcasts the stored stream to an input stream. Returns null if this object doesn't refer to an input stream.
         [[nodiscard]] const AsyncInputStream *GetInputStream() const
@@ -6150,10 +6242,18 @@ namespace em::Proc
                 return nullptr;
             return static_cast<const AsyncOutputStream *>(stream);
         }
+        // Downcasts the stored stream to a process stream. Returns null if this object doesn't refer to a process stream.
+        [[nodiscard]] const AsyncProcessStream *GetProcessStream() const
+        {
+            if (!key.IsProcess())
+                return nullptr;
+            return static_cast<const AsyncProcessStream *>(stream);
+        }
     };
 
     // The immediate result of trying to perform IO on a stream in an `AsyncManager`.
-    // `result` is the only truly useful bit of information. The rest is there just in case, so you don't have to call `manager.Get(key)` yourself.
+    // Here, `result` is the only truly useful piece of information. The `AsyncSlot` base is there just in case,
+    //   so you don't have to call `manager.Get(key)` yourself.
     struct AsyncResult : AsyncSlot
     {
         // Intentionally not `AsyncIoResult`. That's in `AsyncEvent`.
@@ -6169,19 +6269,50 @@ namespace em::Proc
         // Check `operator bool` before you check this.
         AsyncIoResult result = AsyncIoResult::error;
         // How many bytes were read or written.
+        // Note that if you passed `pos > 0` when starting the IO operation, that existing offset is not included here (i.e. increase your stored `pos`
+        //   by this amount, instead of overwriting it).
         std::size_t num_bytes = 0;
     };
 
+    // Used by `AsyncProcessStreamResult` below.
+    enum class AsyncProcessResult
+    {
+        // The process is still running. You'll receive an event when it exits.
+        not_ready,
+        // The process has already exited. There will be no further event.
+        exited,
+        // Something is wrong. Check `HasError()` on the stream and on `AsyncManager`.
+        error,
+    };
+
+    [[nodiscard]] inline const char *to_string(AsyncProcessResult result)
+    {
+        switch (result)
+        {
+            case AsyncProcessResult::not_ready: return "not_ready";
+            case AsyncProcessResult::exited:    return "exited";
+            case AsyncProcessResult::error:     return "error";
+        }
+        assert(false && "Invalid enum.");
+        return "??";
+    }
+
+    // The immediate result of inserting a `AsyncProcessStream` into `AsyncManager`.
+    struct AsyncProcessStreamResult : AsyncSlot
+    {
+        AsyncProcessResult result = AsyncProcessResult::error;
+    };
+
     // Stores IO streams and performs async IO operations on them. Single-threaded.
-    class AsyncManager : public StoresErrorMessage
+    class AsyncManager : public MaybeErrorMessage
     {
       public:
         AsyncManager() {}
 
-        using StoresErrorMessage::StoresErrorMessage;
+        using MaybeErrorMessage::MaybeErrorMessage;
 
         [[nodiscard]] AsyncManager(AsyncManager &&other) noexcept
-            : StoresErrorMessage(std::move(other)),
+            : MaybeErrorMessage(std::move(other)),
             state(std::move(other.state))
         {
             other.state = {};
@@ -6189,7 +6320,7 @@ namespace em::Proc
 
         AsyncManager &operator=(AsyncManager other) noexcept
         {
-            std::swap(static_cast<StoresErrorMessage &>(*this), static_cast<StoresErrorMessage &>(other));
+            std::swap(static_cast<MaybeErrorMessage &>(*this), static_cast<MaybeErrorMessage &>(other));
             std::swap(state, other.state);
             return *this;
         }
@@ -6247,14 +6378,75 @@ namespace em::Proc
         [[nodiscard]] AsyncInputKey Add(AsyncInputStream &&stream)
         {
             AsyncInputKey ret;
-            ret.BasicAsyncKey::operator=(AddLow(detail::asynckey_stream_kind_input, static_cast<BasicAsyncIoStream &&>(stream)));
+            ret.BasicAsyncKey::operator=(AddLow(detail::asynckey_stream_kind_input, std::move(stream)).key);
             return ret;
         }
         // This is the version for output streams.
         [[nodiscard]] AsyncOutputKey Add(AsyncOutputStream &&stream)
         {
             AsyncOutputKey ret;
-            ret.BasicAsyncKey::operator=(AddLow(detail::asynckey_stream_kind_output, static_cast<BasicAsyncIoStream &&>(stream)));
+            ret.BasicAsyncKey::operator=(AddLow(detail::asynckey_stream_kind_output, std::move(stream)).key);
+            return ret;
+        }
+
+        // Inserts a process stream. Unlike the versions for IO streams, this immediately begins the async operation,
+        //   i.e. starts waiting for the process to exit. This also means you have more error conditions to check, see below.
+        // If the result is falsey (this implies `ret.result == error`), the stream failed to insert because the manager has errored,
+        //   consult `manager.ErrorMessage()` and stop using this manager.
+        // If the result is truthy, the stream was inserted successfully. Then consult `ret.result`:
+        //   `ret.result == error` means the stream has errored when trying to wait for the process, consult `ret.stream->ErrorMessage()`.
+        //   `ret.result == exited` means the process has already exited. You'll get no further event on it. This doesn't update `proc.ExitReason()`
+        //     in the process, you must call `proc.WaitUntilExit()` or `proc.UpdateState()` yourself.
+        //   `ret.result == not_ready` means the process is still running, you'll get an event when it exits. This is the happy path.
+        // So if the result is truthy, you'll have to call `manager.Remove(ret.key)` sooner or later. If `ret.result != not_ready`,
+        //   you should call `manager.Remove(ret.key)` immediately. (In theory we could automate this, but this would be inconsistent with the other
+        //   async streams, and would also make it impossible to inspect the stream before automatically destroying it, beyond us automatically
+        //   extracting the error message from it. For similar reasons we don't auto-remove those streams when receiving an event from them.)
+        [[nodiscard]] AsyncProcessStreamResult AddProcessStream(AsyncProcessStream &&stream)
+        {
+            AddLowResult add_result = AddLow(detail::asynckey_stream_kind_process, static_cast<BasicAsyncIoStream &&>(stream));
+            AsyncProcessStreamResult ret;
+            if (!add_result.key)
+            {
+                assert(HasError()); // Surely an error in the manager?
+                return ret;
+            }
+
+            ret.AsyncSlot::operator=(add_result.slot->ToPublicSlotDesc(add_result.key));
+
+            std::size_t pos = 0;
+            AsyncResult read_result = ReadOrWriteUnbuffered<true>(add_result.key, {&detail::dummy_pipe_read_target, 1}, pos);
+            switch (read_result.result)
+            {
+              case IoResult::ok:
+                {
+                    assert(false); // Did the subprocess touch our pipe?
+
+                    // In this error message, it's not entirely accurate to call this a "pipe" if we happen to use `pidfd_open()`,
+                    //   but not sure how to word this better.
+                    add_result.slot->stable->stream.MaybeErrorMessage::operator=({error_message, "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when inserting the pipe into the async manager."});
+                    ret.result = AsyncProcessResult::error;
+                }
+                break;
+              case IoResult::end_of_buffer:
+                {
+                    assert(false); // What?
+
+                    add_result.slot->stable->stream.MaybeErrorMessage::operator=({error_message, "Unexpected `end_of_buffer` from the dummy pipe."});
+                    ret.result = AsyncProcessResult::error;
+                }
+                break;
+              case IoResult::not_ready:
+                ret.result = AsyncProcessResult::not_ready;
+                break;
+              case IoResult::end_of_stream:
+                ret.result = AsyncProcessResult::exited;
+                break;
+              case IoResult::error:
+                ret.result = AsyncProcessResult::error;
+                break;
+            }
+
             return ret;
         }
 
@@ -6315,9 +6507,10 @@ namespace em::Proc
         // Tries to fill `data` starting from `pos` and until the end. Increases `pos` to indicate how many bytes we were able to get.
         // Returns `ok` if successfully read some bytes and incremented `pos`, or returns something else and leaves `pos` unmodified.
         // You can call this in a loop while it keeps returning `ok`.
-        // If this returns `not_ready`, it means the operation became asynchronous (and `pos` was not updated). Then you must keep `data` alive
-        //   until `GetSingleEvent()`/`GetEvents()` reports the operation as completed. But you don't have keep `pos` alive.
-        // If this returns `error`, then either the key is invalid, or the stream errored.
+        // If this returns `not_ready`, it means the operation became asynchronous (and `pos` was not updated). Then you must keep the data that
+        //   `data` points to alive until `GetSingleEvent()`/`GetEvents()` reports the operation as completed. But you don't have to keep `pos`
+        //   at the same address.
+        // If `ret.result == error`, then either the key is invalid (then `ret` is also falsey), or the stream errored.
         // You can get the stream using `manager.GetStream(key)`, and then call `stream.HasError()` and `stream.ErrorMessage()` on it.
         // You can remove the offending stream using `manager.Remove(key)` and continue using this manager.
         [[nodiscard]] AsyncResult ReadUnbuffered(AsyncInputKey key, std::span<char> data, std::size_t &pos)
@@ -6365,8 +6558,10 @@ namespace em::Proc
         //   you need to do `pos += ret.num_bytes` rather than `pos = ret.num_bytes`).
         // If it's `error`, then consult `ret.stream.ErrorMessage()`. Then you may `manager.Remove(key)` and continue using the remaining streams.
         // If it's `end_of_stream`, then the stream reached EOF and you should call `manager.Remove(key)` on it.
-        // It should be impossible to get `not_ready` or `end_of_buffer` here.
-        // `ret.stream` is purely for convenience, you can get the same stream from `manager.GetStream(ret.key)`.
+        // And note that `ret.stream` is purely for convenience, you can get the same stream from `manager.GetStream(ret.key)`.
+        // For process streams (as opposed to IO streams), it's impossible to receive `ok`. For those, `end_of_stream` means that the process has terminated.
+        // Note that receiving an event for a process stream doesn't update `proc.ExitReason()` in the process, you must call `proc.WaitUntilExit()`
+        //   or `proc.UpdateState()` yourself.
         [[nodiscard]] AsyncEvent GetSingleEvent(int wait_ms)
         {
             AsyncEvent ret;
@@ -6419,27 +6614,39 @@ namespace em::Proc
             #endif
             ret.stream = &stream;
 
-            // Using `!= output` to include the process state streams as "read".
-            const bool is_read = (ret.key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output;
+            // Using `!= output` to count the process streams as "read".
+            const bool is_read_or_proc = (ret.key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output;
+            const bool is_proc = (ret.key.raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_process;
 
             // IO error.
             if (!ok)
             {
                 assert(num_bytes_transferred == 0);
-                ret.result = detail::ReadWriteErrorToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read, error);
+                ret.result = detail::ReadWriteErrorToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc, error);
+                assert(ret.result != AsyncIoResult::ok);
                 // For consistency with `ReadOrWriteUnbuffered()`, errors here don't make the stream null.
                 if (ret.result == AsyncIoResult::error)
                     stream.error_string = "Async operation finished with an error: " + detail::WinApiErrorToString(error);
+
                 return ret;
             }
 
             // No bytes transferred.
             if (num_bytes_transferred == 0)
             {
-                ret.result = detail::ReadWriteZeroBytesToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read);
+                ret.result = detail::ReadWriteZeroBytesToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc);
+                assert(ret.result != AsyncIoResult::ok);
                 // For consistency with `ReadOrWriteUnbuffered()`, errors here don't make the stream null.
                 if (ret.result == AsyncIoResult::error)
                     stream.error_string = "Async operation unexpectedly returned 0 bytes.";
+                return ret;
+            }
+
+            // If this is a proc stream at this point, something went wrong (someone sent data into the dummy pipe).
+            if (is_proc)
+            {
+                stream.error_string = "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when receiving an async event.";
+                ret.result = AsyncIoResult::error;
                 return ret;
             }
 
@@ -6452,6 +6659,7 @@ namespace em::Proc
             return ret;
         }
 
+        // A range that calls `GetSingleEvent()` for you. See `GetEvents()` below.
         class EventRange
         {
           public:
@@ -6517,7 +6725,7 @@ namespace em::Proc
         };
 
         // Returns a range that calls `GetSingleEvent()` repeatedly.
-        // If `wait_ms` is not negative (meaning not blocking infinitely), then the calls to `GetSingleEvent()` after the first one receive duration
+        // If `wait_ms` is non-negative (meaning not blocking infinitely), then the calls to `GetSingleEvent()` after the first one receive duration 0.
         // The range finishes either when there are no more events, or when the manager errored (check `manager.HasError()`).
         [[nodiscard]] EventRange GetEvents(int wait_ms)
         {
@@ -6525,132 +6733,7 @@ namespace em::Proc
         }
 
       private:
-        // This is a generic version for any async streams. You normally don't want this one, mainly for internal use.
-        [[nodiscard]] BasicAsyncKey AddLow(std::uintptr_t stream_kind_bits, BasicAsyncIoStream &&stream)
-        {
-            // `stream_kind_bits` must only contain the bits in the stream kind mask, and those bits can't be all zeroes.
-            assert(stream_kind_bits != 0 && !(stream_kind_bits & ~detail::asynckey_stream_kind_mask));
-
-            // Do nothing if the manager itself is in an error state.
-            // This is a nice thing to do, since we can add errors to the manager below (when inserting an errored stream).
-            if (HasError())
-                return {};
-
-            // Check inserted stream for errors.
-            if (stream.HasError())
-            {
-                // For this class we don't overwrite `*this` on failure. Destroying the old instance involves a bunch of WinAPI calls,
-                //   feels wrong to force that on error.
-                error_string = "Bad stream inserted: " + stream.ErrorMessage();
-                return {};
-            }
-
-            // Check inserted stream for being null.
-            if (!stream)
-            {
-                error_string = "Null stream inserted.";
-                return {};
-            }
-
-            // Find a free slot or create a new one. Also determine the key.
-            BasicAsyncKey ret_key; // Note that `raw_value` defaults to
-            Slot *slot = nullptr;
-            if (state.free_slot_index != detail::asynckey_index_mask)
-            {
-                // We have a free slot.
-
-                slot = &state.slots[state.free_slot_index];
-
-                // Assemble the resulting key.
-                ret_key.raw_value = state.free_slot_index;
-                ret_key.raw_value |= slot->key_and_data.raw_value & detail::asynckey_generation_counter_mask;
-
-                // Update the free list.
-                state.free_slot_index = slot->key_and_data.raw_value & detail::asynckey_index_mask;
-                #ifdef _WIN32
-                // Zero the index in the slot. We only need to preserve the generation counter.
-                slot->key_and_data.raw_value &= ~detail::asynckey_index_mask;
-                #else
-                #error need dense index here
-                #endif
-            }
-            else
-            {
-                // We have no free slots, need a new one.
-
-                // The bits outside of the index are left zeroed: free slot bit is false, and the generation is zero.
-                ret_key.raw_value = state.slots.size();
-                if (ret_key.raw_value & ~detail::asynckey_index_mask)
-                {
-                    // How did you get an index so large?
-                    assert(false);
-                    error_string = "Too many streams inserted into an async manager.";
-                    return {};
-                }
-
-                slot = &state.slots.emplace_back();
-                #ifdef _WIN32
-                // Store the generation counter, which is zero. Not storing any index.
-                // Below we also add the stream kind there.
-                slot->key_and_data.raw_value = 0;
-                #else
-                #error need dense index here
-                #endif
-
-                // This can't really be lazy. We'll need it to exist on the first read/write operation, even if it ends up not being delayed.
-                // So no point in being lazy with this.
-                slot->stable = std::make_unique<Slot::Stable>();
-            }
-
-            // Write the slot kind. This also marks the slot as non-free
-            assert(slot->SlotIsFree()); // Check that those bits were zeroed before.
-            slot->key_and_data.raw_value |= stream_kind_bits;
-            ret_key.raw_value |= stream_kind_bits;
-
-            // Save the stream.
-            slot->stable->stream = std::move(stream);
-
-            // Create the IOCP on the first stream insertion.
-            // We could do something clever here and merge the branches, but it's easier not to.
-            if (!state.iocp_handle)
-            {
-                // Apparently the number of threads controls how many threads can poll the IOCP for completed tasks.
-                // It's not entirely clear from the docs, but apparently the first poll attaches the thread to the IOCP,
-                //   so other threads then can't poll it, even if the original thread is not actively doing it right now.
-                state.iocp_handle = CreateIoCompletionPort(slot->stable->stream.Handle(), nullptr, ret_key.raw_value, /*max num threads:*/1);
-
-                // Returns null on failure, not `INVALID_HANDLE_VALUE`.
-                if (!state.iocp_handle)
-                {
-                    assert(false);
-                    error_string = "`CreateIoCompletionPort()` failed to create IOCP: " + detail::WinApiErrorToString(GetLastError());
-                    return {};
-                }
-            }
-            else
-            {
-                // `NumberOfConcurrentThreads` (I'm passing `0` here) should be ignored here, since we passed a non-null `ExistingCompletionPort`.
-                HANDLE result = CreateIoCompletionPort(slot->stable->stream.Handle(), state.iocp_handle, ret_key.raw_value, 0);
-
-                if (!result)
-                {
-                    assert(false);
-                    error_string = "`CreateIoCompletionPort()` failed to add handle to an existing IOCP: " + detail::WinApiErrorToString(GetLastError());
-                    return {};
-                }
-
-                assert(result == state.iocp_handle);
-            }
-
-            // Check that neither the returned key nor `slot->key` have any weird bits set.
-            assert(!((slot->key_and_data.raw_value | ret_key.raw_value) & detail::asynckey_active_async_op_bit));
-
-            // Increment filled slot counter.
-            state.num_filled_slots++;
-
-            return ret_key;
-        }
-
+        // Returns falsey if the key is invalid. IO errors are not falsey.
         template <bool Read>
         [[nodiscard]] AsyncResult ReadOrWriteUnbuffered(
             BasicAsyncKey key,
@@ -6800,6 +6883,144 @@ namespace em::Proc
         [[nodiscard]] const Slot *GetSlotByKey(BasicAsyncKey key) const
         {
             return const_cast<AsyncManager &>(*this).GetSlotByKey(key);
+        }
+
+        struct AddLowResult
+        {
+            // Both fields are intended to be null or not null at the same timie.
+
+            BasicAsyncKey key;
+            Slot *slot = nullptr;
+        };
+
+        // This is a generic version for any async streams. You normally don't want this one, mainly for internal use.
+        // Returns a falsey instsance on failure.
+        [[nodiscard]] AddLowResult AddLow(std::uintptr_t stream_kind_bits, BasicAsyncIoStream &&stream)
+        {
+            AddLowResult ret;
+
+            // `stream_kind_bits` must only contain the bits in the stream kind mask, and those bits can't be all zeroes.
+            assert(stream_kind_bits != 0 && !(stream_kind_bits & ~detail::asynckey_stream_kind_mask));
+
+            // Do nothing if the manager itself is in an error state.
+            // This is a nice thing to do, since we can add errors to the manager below (when inserting an errored stream).
+            if (HasError())
+                return ret;
+
+            // Check inserted stream for errors.
+            if (stream.HasError())
+            {
+                // For this class we don't overwrite `*this` on failure. Destroying the old instance involves a bunch of WinAPI calls,
+                //   feels wrong to force that on error.
+                error_string = "Bad stream inserted: " + stream.ErrorMessage();
+                return ret;
+            }
+
+            // Check inserted stream for being null.
+            if (!stream)
+            {
+                error_string = "Null stream inserted.";
+                return ret;
+            }
+
+            // Find a free slot or create a new one. Also determine the key.
+            if (state.free_slot_index != detail::asynckey_index_mask)
+            {
+                // We have a free slot.
+
+                ret.slot = &state.slots[state.free_slot_index];
+
+                // Assemble the resulting key.
+                ret.key.raw_value = state.free_slot_index;
+                ret.key.raw_value |= ret.slot->key_and_data.raw_value & detail::asynckey_generation_counter_mask;
+
+                // Update the free list.
+                state.free_slot_index = ret.slot->key_and_data.raw_value & detail::asynckey_index_mask;
+                #ifdef _WIN32
+                // Zero the index in the slot. We only need to preserve the generation counter.
+                ret.slot->key_and_data.raw_value &= ~detail::asynckey_index_mask;
+                #else
+                #error need dense index here
+                #endif
+            }
+            else
+            {
+                // We have no free slots, need a new one.
+
+                // The bits outside of the index are left zeroed: free slot bit is false, and the generation is zero.
+                ret.key.raw_value = state.slots.size();
+                if (ret.key.raw_value & ~detail::asynckey_index_mask)
+                {
+                    // How did you get an index so large?
+                    assert(false);
+                    error_string = "Too many streams inserted into an async manager.";
+                    ret = {};
+                    return ret;
+                }
+
+                ret.slot = &state.slots.emplace_back();
+                #ifdef _WIN32
+                // Store the generation counter, which is zero. Not storing any index.
+                // Below we also add the stream kind there.
+                ret.slot->key_and_data.raw_value = 0;
+                #else
+                #error need dense index here
+                #endif
+
+                // This can't really be lazy. We'll need it to exist on the first read/write operation, even if it ends up not being delayed.
+                // So no point in being lazy with this.
+                ret.slot->stable = std::make_unique<Slot::Stable>();
+            }
+
+            // Write the slot kind. This also marks the slot as non-free
+            assert(ret.slot->SlotIsFree()); // Check that those bits were zeroed before.
+            ret.slot->key_and_data.raw_value |= stream_kind_bits;
+            ret.key.raw_value |= stream_kind_bits;
+
+            // Save the stream.
+            ret.slot->stable->stream = std::move(stream);
+
+            // Create the IOCP on the first stream insertion.
+            // We could do something clever here and merge the branches, but it's easier not to.
+            if (!state.iocp_handle)
+            {
+                // Apparently the number of threads controls how many threads can poll the IOCP for completed tasks.
+                // It's not entirely clear from the docs, but apparently the first poll attaches the thread to the IOCP,
+                //   so other threads then can't poll it, even if the original thread is not actively doing it right now.
+                state.iocp_handle = CreateIoCompletionPort(ret.slot->stable->stream.Handle(), nullptr, ret.key.raw_value, /*max num threads:*/1);
+
+                // Returns null on failure, not `INVALID_HANDLE_VALUE`.
+                if (!state.iocp_handle)
+                {
+                    assert(false);
+                    error_string = "`CreateIoCompletionPort()` failed to create IOCP: " + detail::WinApiErrorToString(GetLastError());
+                    ret = {};
+                    return ret;
+                }
+            }
+            else
+            {
+                // `NumberOfConcurrentThreads` (I'm passing `0` here) should be ignored here, since we passed a non-null `ExistingCompletionPort`.
+                HANDLE result = CreateIoCompletionPort(ret.slot->stable->stream.Handle(), state.iocp_handle, ret.key.raw_value, 0);
+
+                if (!result)
+                {
+                    assert(false);
+                    error_string = "`CreateIoCompletionPort()` failed to add handle to an existing IOCP: " + detail::WinApiErrorToString(GetLastError());
+                    ret = {};
+                    return ret;
+                }
+
+                assert(result == state.iocp_handle);
+            }
+
+            // Check that neither the returned key nor `slot->key` have any weird bits set.
+            assert(!((ret.slot->key_and_data.raw_value | ret.key.raw_value) & detail::asynckey_active_async_op_bit));
+
+            // Increment filled slot counter.
+            state.num_filled_slots++;
+
+            return ret;
         }
 
         struct State
