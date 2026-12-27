@@ -368,9 +368,9 @@ namespace em::Proc
         Flag check_sigchld_posix = true;
         #endif
 
-        // Sets all the flags to false, to opt out of this library touching any process-wide settings.
+        // Disables the flags that would touch any process-wide settings.
         // Returns true on success, or false if some of the flags were already consumed.
-        bool DisableAllFlags()
+        bool DisableChangingProcessWideSettings()
         {
             bool ok = true;
 
@@ -406,7 +406,7 @@ namespace em::Proc
     // Returns the global library settings that you can modify. You should set them before the first use of the library.
     //
     // By default, this library will change some process-wide platform-specific settings to sane values.
-    // You can opt out of that by changing the respective flag to false, or `GlobalSettings().DisableAllFlags();` to set all flags to false.
+    // You can opt out of that by changing the respective flag to false, or `GlobalSettings().DisableChangingProcessWideSettings();` to set all flags to false.
     //
     // The library checks each flag exactly once, when it needs it. After that it can't be changed.
     //
@@ -422,7 +422,7 @@ namespace em::Proc
         return *detail::GlobalSettingsStorage().ptr.load(std::memory_order_acquire);
     }
 
-    // Makes `GlobalSettings()` point elsewhere. Great for merging settings structs across DLLs. If given null, restores the default location.
+    // Makes `GlobalSettings()` point elsewhere. Good for merging settings structs across DLLs. If given null, restores the default location.
     // This should really only point to global variables (the default storage used by `GlobalSettings()` counts as one). If not, you're risking a data race,
     //   since another thread can still use the old struct for a while after you change the pointer.
     inline void SetGlobalSettingsPtr(Settings *ptr)
@@ -610,6 +610,35 @@ namespace em::Proc
         // Template arguments after `Deduce...` can't be specified by the user and must be deduced.
         template <typename>
         concept Deduce = false;
+
+
+        #ifdef _WIN32
+        template <typename T>
+        struct ResetOnMove
+        {
+            T value{};
+
+            constexpr ResetOnMove() {}
+
+            ResetOnMove(const ResetOnMove &) = default;
+            ResetOnMove &operator=(const ResetOnMove &) = default;
+
+            ResetOnMove(ResetOnMove &&other) noexcept
+                : value(std::move(other.value))
+            {
+                other.value = T{};
+            }
+
+            ResetOnMove &operator=(ResetOnMove &&other) noexcept
+            {
+                if (this == &other)
+                    return *this; // Not required, but a nice thing to do.
+                value = std::move(other.value);
+                other.value = T{};
+                return *this;
+            }
+        };
+        #endif
 
 
         // Returns the array size for `argv`-style arrays.
@@ -1253,31 +1282,6 @@ namespace em::Proc
         return "??";
     }
 
-    // A subset of `IoResult` that you can get from async events.
-    enum class AsyncIoResult
-    {
-        // Managed to read or write some bytes. See `AsyncEvent::num_bytes` for how many (on other result values it will be zero).
-        ok,
-
-        // The stream was disconnected while we were waiting. Zero bytes processed.
-        end_of_stream,
-
-        // Something broke, call `ErrorMessage()` on the stream for more details.
-        error,
-    };
-
-    [[nodiscard]] inline const char *to_string(AsyncIoResult result)
-    {
-        switch (result)
-        {
-            case AsyncIoResult::ok:            return "ok";
-            case AsyncIoResult::end_of_stream: return "end_of_stream";
-            case AsyncIoResult::error:         return "error";
-        }
-        assert(false && "Invalid enum.");
-        return "??";
-    }
-
     namespace detail
     {
         #ifdef _WIN32
@@ -1286,6 +1290,14 @@ namespace em::Proc
             sync, // Certainly a sync operation.
             starting_async, // Starting an operation that can become async.
             finishing_async, // Processing an event from a finished async operation.
+        };
+
+        // A subset of `IoResult` that you can get from async events.
+        enum class AsyncIoResult
+        {
+            ok,
+            end_of_stream,
+            error,
         };
 
         // Call this if a read/write operation returned failure, pass `GetLastError()`.
@@ -1934,11 +1946,22 @@ namespace em::Proc
 
       protected:
         #ifdef _WIN32
-        // The offset into the handle. We increment it when reading/writing.
-        // This is a bit sketchy, but hear me out. For pipes and for output files in append mode, this does nothing.
-        // And for input files and non-append output files this is necessary.
-        // This is a tiny bit wasteful, since most of our async streams are pipes, but very convenient.
-        std::uint64_t file_pos_win = 0;
+        struct State
+        {
+            // The offset into the handle. We increment it when reading/writing.
+            // This is a bit sketchy, but hear me out. For pipes and for output files in append mode, this does nothing.
+            // And for input files and non-append output files this is necessary.
+            // This is a tiny bit wasteful, since most of our async streams are pipes, but very convenient.
+            std::uint64_t file_pos = 0;
+
+            // If not zero, this acts as a hardcoded result the next time someone tries to interact with this file.
+            // `0` means nothing is stored.
+            // `-1` means EOF.
+            // 1+ means ok with that many bytes processed.
+            // There's no value to indicate error, because for that you just store the error in its usual place.
+            std::uint64_t queued_result = 0;
+        };
+        detail::ResetOnMove<State> async_state_win;
 
         friend class AsyncManager;
         #endif
@@ -6260,20 +6283,6 @@ namespace em::Proc
         IoResult result = IoResult::error;
     };
 
-    // A single event received from `AsyncManager`. See `AsyncManager::GetSingleEvent()` for a more detailed explanation.
-    struct AsyncEvent : AsyncSlot
-    {
-        // This object will be falsey if we're out of events or on `AsyncManager` error.
-
-        // `ok` if we read/wrote some bytes (check `num_bytes`), or `end_of_stream` on EOF, or `error` on stream error (check `stream->ErrorMessage()`).
-        // Check `operator bool` before you check this.
-        AsyncIoResult result = AsyncIoResult::error;
-        // How many bytes were read or written.
-        // Note that if you passed `pos > 0` when starting the IO operation, that existing offset is not included here (i.e. increase your stored `pos`
-        //   by this amount, instead of overwriting it).
-        std::size_t num_bytes = 0;
-    };
-
     // Used by `AsyncProcessStreamResult` below.
     enum class AsyncProcessResult
     {
@@ -6553,18 +6562,22 @@ namespace em::Proc
         // If the return value is falsey, then either there is no event (not possible for negative `wait_ms`),
         //   or the manager doesn't store any streams (`Size() == 0`), or the manager has errored (call `manager.HasError()` to check,
         //   and if that returns true, call `manager.ErrorMessage()` for details).
-        // If the return value is truthy, you got an event. Check `ret.result` in the return value.
-        // If it's `ok`, then `ret.num_bytes` is how many bytes were read or written (if you passed a non-zero `pos` to the read or write call,
-        //   you need to do `pos += ret.num_bytes` rather than `pos = ret.num_bytes`).
-        // If it's `error`, then consult `ret.stream.ErrorMessage()`. Then you may `manager.Remove(key)` and continue using the remaining streams.
-        // If it's `end_of_stream`, then the stream reached EOF and you should call `manager.Remove(key)` on it.
-        // And note that `ret.stream` is purely for convenience, you can get the same stream from `manager.GetStream(ret.key)`.
-        // For process streams (as opposed to IO streams), it's impossible to receive `ok`. For those, `end_of_stream` means that the process has terminated.
-        // Note that receiving an event for a process stream doesn't update `proc.ExitReason()` in the process, you must call `proc.WaitUntilExit()`
+        // If the return value is truthy, you got an event, meaning this stream is now ready for more IO.
+        // Call `ReadUnbuffered()` or `WriteUnbuffered()` on it again.
+        // NOTE: For the first call after this, you must pass the exact same parameters you passed when the call went async. (In particular, the buffer size
+        //   and the `pos` value must be exactly the same. The buffer contents, and addresses of both the buffer and of `pos` can be different.
+        //   The ban on moving the buffer in memory that starts when the operation goes async ends when this event arrives, even before you peform your next IO.)
+        // It's not really necessary to check the stream for errors after this call, since you'll just get that error from your next IO.
+        //   Except for process streams, see below.
+        //
+        // If you got this event on a process stream, it means the process either completed or the stream errored.
+        // For process streams there is no operation that you could retry.
+        // Instead, just check `ret.stream->HasError()` to know which one it is, then `manager.Remove(ret.key);`.
+        // Note that receiving this event doesn't update `proc.ExitReason()` in the process, you must call `proc.WaitUntilExit()`
         //   or `proc.UpdateState()` yourself.
-        [[nodiscard]] AsyncEvent GetSingleEvent(int wait_ms)
+        [[nodiscard]] AsyncSlot GetSingleEvent(int wait_ms)
         {
-            AsyncEvent ret;
+            AsyncSlot ret;
 
             if (HasError())
                 return ret;
@@ -6618,43 +6631,48 @@ namespace em::Proc
             const bool is_read_or_proc = (ret.key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output;
             const bool is_proc = (ret.key.raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_process;
 
+            detail::AsyncIoResult io_result = detail::AsyncIoResult::error;
+
             // IO error.
             if (!ok)
             {
                 assert(num_bytes_transferred == 0);
-                ret.result = detail::ReadWriteErrorToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc, error);
-                assert(ret.result != AsyncIoResult::ok);
-                // For consistency with `ReadOrWriteUnbuffered()`, errors here don't make the stream null.
-                if (ret.result == AsyncIoResult::error)
+                io_result = detail::ReadWriteErrorToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc, error);
+                assert(io_result != detail::AsyncIoResult::ok);
+                if (io_result == detail::AsyncIoResult::error)
                     stream.error_string = "Async operation finished with an error: " + detail::WinApiErrorToString(error);
-
-                return ret;
             }
-
             // No bytes transferred.
-            if (num_bytes_transferred == 0)
+            else if (num_bytes_transferred == 0)
             {
-                ret.result = detail::ReadWriteZeroBytesToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc);
-                assert(ret.result != AsyncIoResult::ok);
-                // For consistency with `ReadOrWriteUnbuffered()`, errors here don't make the stream null.
-                if (ret.result == AsyncIoResult::error)
+                io_result = detail::ReadWriteZeroBytesToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc);
+                assert(io_result != detail::AsyncIoResult::ok);
+                if (io_result == detail::AsyncIoResult::error)
                     stream.error_string = "Async operation unexpectedly returned 0 bytes.";
-                return ret;
             }
-
-            // If this is a proc stream at this point, something went wrong (someone sent data into the dummy pipe).
-            if (is_proc)
+            else
             {
-                stream.error_string = "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when receiving an async event.";
-                ret.result = AsyncIoResult::error;
-                return ret;
+                // Async operation reported success.
+
+                // If this is a proc stream at this point, something went wrong (someone sent data into the dummy pipe).
+                if (is_proc)
+                {
+                    stream.error_string = "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when receiving an async event.";
+                    io_result = detail::AsyncIoResult::error;
+                }
+                else
+                {
+                    io_result = detail::AsyncIoResult::ok;
+                    stream.async_state_win.value.queued_result = num_bytes_transferred;
+
+                    // Also update the position in the stream.
+                    stream.async_state_win.value.file_pos += num_bytes_transferred;
+                }
             }
 
-            ret.result = AsyncIoResult::ok;
-            ret.num_bytes = num_bytes_transferred;
-
-            // Also update the position in the stream.
-            stream.file_pos_win += num_bytes_transferred;
+            // Queue EOF in the stream if needed. All other possible results are already handled above.
+            if (io_result == detail::AsyncIoResult::end_of_stream)
+                stream.async_state_win.value.queued_result = std::size_t(-1);
 
             return ret;
         }
@@ -6666,7 +6684,7 @@ namespace em::Proc
             class Iterator
             {
               public:
-                using value_type = AsyncEvent;
+                using value_type = AsyncSlot;
                 using difference_type = std::ptrdiff_t;
 
                 // Have to specify this manually, since the default deduction makes this a forward iterator, which isn't the right category.
@@ -6674,7 +6692,7 @@ namespace em::Proc
 
                 constexpr Iterator() {}
 
-                [[nodiscard]] const AsyncEvent &operator*() const
+                [[nodiscard]] const value_type &operator*() const
                 {
                     return result;
                 }
@@ -6707,7 +6725,7 @@ namespace em::Proc
 
                 AsyncManager *manager = nullptr;
                 bool blocking = false;
-                AsyncEvent result;
+                value_type result;
 
                 friend EventRange;
             };
@@ -6751,19 +6769,38 @@ namespace em::Proc
 
             Slot::Stable &stable = *slot->stable;
 
+            // If we have a queued result, use that instead of performing any real IO.
+            if (stable.stream.async_state_win.value.queued_result != 0)
+            {
+                if (stable.stream.async_state_win.value.queued_result == std::size_t(-1))
+                {
+                    ret.result = IoResult::end_of_stream;
+                }
+                else
+                {
+                    ret.result = IoResult::ok;
+                    pos += stable.stream.async_state_win.value.queued_result;
+                    assert(pos <= data.size());
+                }
+
+                // Clean the queued result.
+                stable.stream.async_state_win.value.queued_result = 0;
+                return ret;
+            }
+
             // Set up the "overlapped" struct (IO operation params).
             stable.ovl = {}; // Seems to work without this, but probably a good idea.
 
             // Set the operation offset. See the comment on `file_pos_win` for more details.
-            stable.ovl.Offset = DWORD(stable.stream.file_pos_win);
-            stable.ovl.OffsetHigh = DWORD(stable.stream.file_pos_win >> 32);
+            stable.ovl.Offset = DWORD(stable.stream.async_state_win.value.file_pos);
+            stable.ovl.OffsetHigh = DWORD(stable.stream.async_state_win.value.file_pos >> 32);
 
             std::size_t old_pos = pos;
             ret.result = slot->stable->stream.ReadOrWriteUnbuffered<Read, true>(data, pos, &slot->stable->ovl);
 
             // Update the file position. We also need to do this when receiving an async event.
             assert((ret.result == IoResult::ok) == (pos != old_pos));
-            stable.stream.file_pos_win += pos - old_pos;
+            stable.stream.async_state_win.value.file_pos += pos - old_pos;
 
             return ret;
         }

@@ -22,37 +22,51 @@ int main(int, char **argv)
         proc_res.stream->ThrowError();
     m.ThrowError();
 
-    std::string stream_names[3];
+    std::string stream_names[2];
     stream_names[out_key.Index()] = "stdout";
     stream_names[err_key.Index()] = "stderr";
-    stream_names[proc_res.key.Index()] = "proc";
 
-    char stream_buffers[2][5];
-    std::size_t stream_positions[2]{};
-
-    auto FlushStream = [&](em::Proc::AsyncInputKey key)
+    struct InputStreamEntry
     {
-        std::size_t &pos = stream_positions[key.Index()];
+        char buffer[5];
+        std::size_t pos = 0;
+        std::size_t start_pos = 0;
+    };
 
-        if (pos == 0)
+    InputStreamEntry input_streams[2];
+
+    auto FlushStream = [&](em::Proc::AsyncInputKey key, bool is_partial = false)
+    {
+        InputStreamEntry &entry = input_streams[key.Index()];
+
+        if (entry.pos == entry.start_pos)
             return;
 
-        std::cout << stream_names[key.Index()] << " message: `" << std::string_view(stream_buffers[key.Index()], pos) << "`\n";
-        pos = 0;
+        std::cout << stream_names[key.Index()] << " message: `" << std::string_view(entry.buffer + entry.start_pos, entry.pos - entry.start_pos) << "`\n";
+
+        if (is_partial && entry.pos < std::size(entry.buffer))
+        {
+            entry.start_pos = entry.pos;
+        }
+        else
+        {
+            entry.pos = 0;
+            entry.start_pos = 0;
+        }
     };
 
     auto HandleStream = [&](em::Proc::AsyncInputKey key)
     {
-        std::size_t &pos = stream_positions[key.Index()];
-
+        InputStreamEntry &entry = input_streams[key.Index()];
         while (true)
         {
-            em::Proc::AsyncResult result = m.ReadUnbuffered(key, stream_buffers[key.Index()], pos);
+            em::Proc::AsyncResult result = m.ReadUnbuffered(key, entry.buffer, entry.pos);
             switch (result.result)
             {
               case em::Proc::IoResult::ok:
                 break;
               case em::Proc::IoResult::not_ready:
+                FlushStream(key, true);
                 std::cout << stream_names[key.Index()] << " became async\n";
                 return; // Became async.
               case em::Proc::IoResult::end_of_buffer:
@@ -60,11 +74,11 @@ int main(int, char **argv)
                 break;
               case em::Proc::IoResult::end_of_stream:
                 FlushStream(key);
-                std::cout << stream_names[key.Index()] << " sync EOF\n";
+                std::cout << stream_names[key.Index()] << " EOF\n";
                 m.Remove(key);
                 return;
               case em::Proc::IoResult::error:
-                std::cout << stream_names[key.Index()] << " sync error: " << result.stream->ErrorMessage() << '\n';
+                std::cout << stream_names[key.Index()] << " error: " << result.stream->ErrorMessage() << '\n';
                 m.Remove(key);
                 return;
             }
@@ -76,23 +90,17 @@ int main(int, char **argv)
 
     for (auto e : m.GetEvents(-1))
     {
-        switch (e.result)
+        if (auto inp = e.GetInputKey())
         {
-          case em::Proc::AsyncIoResult::ok:
             std::cout << stream_names[e.key.Index()] << " became sync\n";
-            stream_positions[e.key.Index()] += e.num_bytes;
-            HandleStream(e.GetInputKey());
-            break;
-          case em::Proc::AsyncIoResult::end_of_stream:
-            if (auto inp = e.GetInputKey())
-                FlushStream(inp);
-            std::cout << stream_names[e.key.Index()] << " async EOF\n";
+            HandleStream(inp);
+        }
+        else if (e.key.IsProcess())
+        {
+            e.stream->ThrowError();
             m.Remove(e.key);
-            break;
-          case em::Proc::AsyncIoResult::error:
-            std::cout << stream_names[e.key.Index()] << " async error: " << e.stream->ErrorMessage() << '\n';
-            m.Remove(e.key);
-            break;
+
+            std::cout << "proc EOF\n";
         }
     }
     m.ThrowError();

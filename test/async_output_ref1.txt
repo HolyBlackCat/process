@@ -1,0 +1,18 @@
+stdout became async
+stderr became async
+stderr became sync
+stderr message: `Hello`
+stderr message: ` stde`
+stderr message: `rr!`
+stderr became async
+stdout became sync
+stdout message: `Hello`
+stdout message: ` st`
+stdout became async
+stdout became sync
+stdout message: `do`
+stdout message: `ut!`
+stdout EOF
+stderr became sync
+stderr EOF
+proc EOF

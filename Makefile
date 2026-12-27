@@ -1,10 +1,11 @@
 # Since the library is header-only, this makefile is only for running tests.
-
-# CXX := implicit
+# Set `WINDOWS=1` on Windows, or `WINE=1` on Wine. You can also set `CXX=...` to customize the compiler.
 
 OUTPUT_DIR := test/output-$(CXX)
 
-WINDOWS := 0
+WINE := 0
+override WINE := $(filter-out 0,$(WINE))
+WINDOWS := $(WINE)
 override WINDOWS := $(filter-out 0,$(WINDOWS))
 
 ifneq ($(WINDOWS),)
@@ -14,15 +15,11 @@ endif
 
 EXT_EXE := $(if $(WINDOWS),.exe)
 
-EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes async_manager_basics
+EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes async_basics async_output
 # Converts a name of one of the text executables (one of `EXECUTABLES`) to a path to it.
 override exe_name = $(OUTPUT_DIR)/$1$(EXT_EXE)
 
 FLAGS := -Iinclude -std=c++23 -Wall -Wextra -pedantic-errors -Wconversion -D_GLIBCXX_DEBUG -g
-
-# We use this directory and file for testing IO.
-DUMMY_DIR := test/dummy
-DUMMY_FILE := $(DUMMY_DIR)/1.txt
 
 override define lf :=
 $(strip)
@@ -44,7 +41,7 @@ override rm_file = $(call safe_shell_exec,rm -f $(call quote,$(DUMMY_FILE)))
 
 # Don't forget to add all test targets here.
 .PHONY: test_all
-test_all: test_file_io test_redirects test_pipes test_async_manager_basics
+test_all: test_file_io test_redirects test_pipes test_async
 
 ifneq ($(WINDOWS),)
 EXECUTABLES += win_arg_escaping
@@ -137,7 +134,7 @@ test_file_io: $(call exe_name,file_io)
 	done
 
 .PHONY: test_redirects
-test_redirects: TEST_DIR := $(OUTPUT_DIR)/test_file_io
+test_redirects: TEST_DIR := $(OUTPUT_DIR)/test_redirects
 test_redirects: stdout := $(TEST_DIR)/stdout.txt
 test_redirects: stderr := $(TEST_DIR)/stderr.txt
 test_redirects: $(call exe_name,redirects) $(call exe_name,simple_io)
@@ -261,8 +258,18 @@ test_pipes: $(call exe_name,scripted_pipes) $(call exe_name,scripted_io)
 	# * Closing stderr. On POSIX this would crash if `scripted_io` didn't ignore `SIGPIPE`. We ignore it to make the results consistent with Windows.
 	$< pipe_stderr -- $(call exe_name,scripted_io) use_stderr write Hello wait 100 write_fails -- use_stderr read Hello end_of_buffer close_read_pipe
 
-test_async_manager_basics: $(call exe_name,async_manager_basics)
-	$<
+test_async: TEST_DIR := $(OUTPUT_DIR)/test_async
+test_async: stdout := $(TEST_DIR)/async_stdout.txt
+test_async: $(call exe_name,async_basics) $(call exe_name,async_output) $(call exe_name,scripted_io)
+	mkdir -p $(call quote,$(TEST_DIR))
+
+	# Basics.
+	$(call exe_name,async_basics)
+
+	# Output.
+	$(call exe_name,async_output) $(call exe_name,scripted_io) wait 100 use_stderr write "Hello stderr!" wait 100 use_stdout write "Hello st" wait 100 write "dout!" >$(stdout)
+	$(if $(WINE),dos2unix $(stdout))
+	diff $(stdout) test/async_output_ref1.txt || diff $(stdout) test/async_output_ref2.txt
 
 ifneq ($(WINDOWS),)
 .PHONY: test_win_arg_escaping
