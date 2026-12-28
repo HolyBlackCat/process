@@ -46,42 +46,51 @@ int main()
     em::Proc::AsyncManager m;
     Check(!m.HasError());
     CheckEq(m.Capacity(), 0);
+    CheckEq(m.Size(), 0);
 
     em::Proc::BasicAsyncKey k1 = m.Add(MakeDummyStream());
     Check(!m.HasError());
     CheckEq(m.Capacity(), 1);
+    CheckEq(m.Size(), 1);
     CheckEq(k1.raw_value, 0 | em::Proc::detail::asynckey_stream_kind_output);
 
     em::Proc::BasicAsyncKey k2 = m.Add(MakeDummyStream());
     Check(!m.HasError());
     CheckEq(m.Capacity(), 2);
+    CheckEq(m.Size(), 2);
     CheckEq(k2.raw_value, 1 | em::Proc::detail::asynckey_stream_kind_output);
 
     em::Proc::BasicAsyncKey k3 = m.Add(MakeDummyStream());
     Check(!m.HasError());
     CheckEq(m.Capacity(), 3);
+    CheckEq(m.Size(), 3);
     CheckEq(k3.raw_value, 2 | em::Proc::detail::asynckey_stream_kind_output);
 
     Check(m.Remove(k2));
     Check(!m.HasError());
     CheckEq(m.Capacity(), 3);
+    CheckEq(m.Size(), 2);
 
     Check(m.Remove(k1));
     Check(!m.HasError());
     CheckEq(m.Capacity(), 3);
+    CheckEq(m.Size(), 1);
 
     k1 = m.Add(MakeDummyStream());
     Check(!m.HasError());
     CheckEq(m.Capacity(), 3);
+    CheckEq(m.Size(), 2);
     CheckEq(k1.raw_value, std::uintptr_t(1) << em::Proc::detail::asynckey_generation_counter_offset | 0 | em::Proc::detail::asynckey_stream_kind_output);
 
     k2 = m.Add(MakeDummyStream());
     Check(!m.HasError());
     CheckEq(m.Capacity(), 3);
+    CheckEq(m.Size(), 3);
     CheckEq(k2.raw_value, std::uintptr_t(1) << em::Proc::detail::asynckey_generation_counter_offset | 1 | em::Proc::detail::asynckey_stream_kind_output);
 
     em::Proc::BasicAsyncKey k4 = m.Add(MakeDummyStream());
     Check(!m.HasError());
     CheckEq(m.Capacity(), 4);
+    CheckEq(m.Size(), 4);
     CheckEq(k4.raw_value, 3 | em::Proc::detail::asynckey_stream_kind_output);
 }
