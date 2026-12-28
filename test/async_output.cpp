@@ -17,7 +17,9 @@ int main(int, char **argv)
     em::Proc::AsyncManager m;
     em::Proc::AsyncInputKey out_key = m.Add(std::move(out));
     em::Proc::AsyncInputKey err_key = m.Add(std::move(err));
+    std::cout << "Initial async ops: " << m.NumActiveAsyncOps() << '\n';
     em::Proc::AsyncProcessStreamResult proc_res = m.AddProcessStream(std::move(proc_stream));
+    std::cout << "After inserting process: " << m.NumActiveAsyncOps() << '\n';
     if (proc_res)
         proc_res.stream->ThrowError();
     m.ThrowError();
@@ -67,7 +69,7 @@ int main(int, char **argv)
                 break;
               case em::Proc::IoResult::not_ready:
                 FlushStream(key, true);
-                std::cout << stream_names[key.Index()] << " became async\n";
+                std::cout << stream_names[key.Index()] << " became async (" << m.NumActiveAsyncOps() << " total)\n";
                 return; // Became async.
               case em::Proc::IoResult::end_of_buffer:
                 FlushStream(key);
@@ -92,7 +94,7 @@ int main(int, char **argv)
     {
         if (auto inp = e.GetInputKey())
         {
-            std::cout << stream_names[e.key.Index()] << " became sync\n";
+            std::cout << stream_names[e.key.Index()] << " became sync (" << m.NumActiveAsyncOps() << " total)\n";
             HandleStream(inp);
         }
         else if (e.key.IsProcess())
@@ -104,4 +106,6 @@ int main(int, char **argv)
         }
     }
     m.ThrowError();
+
+    std::cout << "Remaining async ops: " << m.NumActiveAsyncOps() << '\n';
 }

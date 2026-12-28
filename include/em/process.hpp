@@ -6433,7 +6433,7 @@ namespace em::Proc
 
                     // In this error message, it's not entirely accurate to call this a "pipe" if we happen to use `pidfd_open()`,
                     //   but not sure how to word this better.
-                    add_result.slot->stable->stream.MaybeErrorMessage::operator=({error_message, "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when inserting the pipe into the async manager."});
+                    add_result.slot->stream.MaybeErrorMessage::operator=({error_message, "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when inserting the pipe into the async manager."});
                     ret.result = AsyncProcessResult::error;
                 }
                 break;
@@ -6441,7 +6441,7 @@ namespace em::Proc
                 {
                     assert(false); // What?
 
-                    add_result.slot->stable->stream.MaybeErrorMessage::operator=({error_message, "Unexpected `end_of_buffer` from the dummy pipe."});
+                    add_result.slot->stream.MaybeErrorMessage::operator=({error_message, "Unexpected `end_of_buffer` from the dummy pipe."});
                     ret.result = AsyncProcessResult::error;
                 }
                 break;
@@ -6471,22 +6471,34 @@ namespace em::Proc
             if (!slot)
                 return false;
 
+            const bool async_op_in_progress = bool(slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit);
+
             // Stop the active async operation.
             // Only necessasry on Windows.
             #ifdef _WIN32
+
             if (slot->IsAsyncOperationTrulyInProgress_Win())
             {
                 slot->SendCancellation_Win();
                 slot->BlockUntilFinished_Win();
             }
+
+            // Check that the cancellation above didn't touch the `asynckey_active_async_op_bit` bit.
+            assert(async_op_in_progress == bool(slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit));
             #endif
+
+            // Reset the async bit if necessary, and then decrement the counter.
+            // We have to do this after the cancellation on Windows, because the `if` check above does nothing if the bit is unset.
+            if (async_op_in_progress)
+            {
+                slot->key_and_data.raw_value &= ~detail::asynckey_active_async_op_bit;
+
+                assert(state.num_active_async_ops > 0);
+                state.num_active_async_ops--;
+            }
 
             // Increment generation counter. I decided to do it on removal only, and not on insertion. This nicely makes 0 the initial generation.
             slot->key_and_data.raw_value += std::uintptr_t(1) << detail::asynckey_generation_counter_offset;
-
-            // Mark as not having async operation in progress.
-            // The cancellation above on Windows doesn't reset this. And we need this on POSIX anyway.
-            slot->key_and_data.raw_value &= ~detail::asynckey_active_async_op_bit;
 
             // Mark as free, by removing the stream kind.
             slot->key_and_data.raw_value &= ~detail::asynckey_stream_kind_mask;
@@ -6551,16 +6563,21 @@ namespace em::Proc
             //   so if they allocate a custom array, they don't allocate more entries than necessary.
             return state.slots.size();
         }
-        // How many streams are currently attached. Between 0 and `Capacity()`, inclusive.
+        // How many streams are currently in this `AsyncManager`. Between 0 and `Capacity()`, inclusive.
         [[nodiscard]] std::size_t Size() const
         {
             return state.num_filled_slots;
+        }
+        // How many streams are currently waiting for an async event. Between 0 and `Size()`, inclusive.
+        [[nodiscard]] std::size_t NumActiveAsyncOps() const
+        {
+            return state.num_active_async_ops;
         }
 
         // Tries to get a single async event.
         // `wait_ms` is how long to wait, possibly `0` to check immediately and don't wait. Pass a negative number (normally `-1`) to wait infinitely.
         // If the return value is falsey, then either there is no event (not possible for negative `wait_ms`),
-        //   or the manager doesn't store any streams (`Size() == 0`), or the manager has errored (call `manager.HasError()` to check,
+        //   or the manager doesn't have any active async operations (`NumActiveAsyncOps() == 0`), or the manager has errored (call `manager.HasError()` to check,
         //   and if that returns true, call `manager.ErrorMessage()` for details).
         // If the return value is truthy, you got an event, meaning this stream is now ready for more IO.
         // Call `ReadUnbuffered()` or `WriteUnbuffered()` on it again.
@@ -6585,9 +6602,10 @@ namespace em::Proc
             if (!state.iocp_handle)
                 return ret; // This is a null instance (no streams are attached yet), nothing to do. This is not an error.
 
-            if (Size() == 0)
+            if (NumActiveAsyncOps() == 0)
                 return ret; // The instance isn't null, but all streams were removed from it. Nothing to do, and this also isn't an error.
 
+          retry:
             DWORD num_bytes_transferred = 0;
             ULONG_PTR completion_key = 0;
             OVERLAPPED *ovl = nullptr;
@@ -6605,27 +6623,30 @@ namespace em::Proc
                 return ret;
             }
 
-            // We have a valid event. Begin assembling the result struct:
+            // We have an event!
 
             // Assert that the reported key doesn't have any weird bits set.
             assert(!(completion_key & detail::asynckey_active_async_op_bit));
 
-            // Key.
             ret.key.raw_value = completion_key;
+            Slot *slot = GetSlotByKey(ret.key);
+            if (!slot)
+            {
+                // Stale completion token?
+                // Not asserting on this nor treating this an an error.
+                // I think this can happen if you remove a stream while an async operation runs on it.
 
-            // Stream.
+                goto retry; // >:3
+            }
+            // A bit wonky but eh.
+            ret = slot->ToPublicSlotDesc(ret.key);
 
-            // Need to silence `offsetof()` warning on GCC and Clang.
-            #ifdef __GNUC__
-            #pragma GCC diagnostic push
-            #pragma GCC diagnostic ignored "-Winvalid-offsetof"
-            #endif
-            // Making a separate variable here, because `ret.stream` is a const pointer.
-            BasicAsyncIoStream &stream = *reinterpret_cast<decltype(Slot::Stable::stream) *>(reinterpret_cast<unsigned char *>(ovl) - offsetof(Slot::Stable, ovl) + offsetof(Slot::Stable, stream));
-            #ifdef __GNUC__
-            #pragma GCC diagnostic pop
-            #endif
-            ret.stream = &stream;
+            // Update the active async operation counter.
+            assert(state.num_active_async_ops > 0);
+            state.num_active_async_ops--;
+            // ...and the bit in the slot.
+            assert(slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit);
+            slot->key_and_data.raw_value &= ~detail::asynckey_active_async_op_bit;
 
             // Using `!= output` to count the process streams as "read".
             const bool is_read_or_proc = (ret.key.raw_value & detail::asynckey_stream_kind_mask) != detail::asynckey_stream_kind_output;
@@ -6640,7 +6661,7 @@ namespace em::Proc
                 io_result = detail::ReadWriteErrorToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc, error);
                 assert(io_result != detail::AsyncIoResult::ok);
                 if (io_result == detail::AsyncIoResult::error)
-                    stream.error_string = "Async operation finished with an error: " + detail::WinApiErrorToString(error);
+                    slot->stream.error_string = "Async operation finished with an error: " + detail::WinApiErrorToString(error);
             }
             // No bytes transferred.
             else if (num_bytes_transferred == 0)
@@ -6648,7 +6669,7 @@ namespace em::Proc
                 io_result = detail::ReadWriteZeroBytesToResult<detail::ReadWriteAsyncKind::finishing_async>(is_read_or_proc);
                 assert(io_result != detail::AsyncIoResult::ok);
                 if (io_result == detail::AsyncIoResult::error)
-                    stream.error_string = "Async operation unexpectedly returned 0 bytes.";
+                    slot->stream.error_string = "Async operation unexpectedly returned 0 bytes.";
             }
             else
             {
@@ -6657,22 +6678,22 @@ namespace em::Proc
                 // If this is a proc stream at this point, something went wrong (someone sent data into the dummy pipe).
                 if (is_proc)
                 {
-                    stream.error_string = "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when receiving an async event.";
+                    slot->stream.error_string = "The subprocess is somehow sending data to the dummy pipe used to track its termination. It's not supposed to do that. Spotted when receiving an async event.";
                     io_result = detail::AsyncIoResult::error;
                 }
                 else
                 {
                     io_result = detail::AsyncIoResult::ok;
-                    stream.async_state_win.value.queued_result = num_bytes_transferred;
+                    slot->stream.async_state_win.value.queued_result = num_bytes_transferred;
 
                     // Also update the position in the stream.
-                    stream.async_state_win.value.file_pos += num_bytes_transferred;
+                    slot->stream.async_state_win.value.file_pos += num_bytes_transferred;
                 }
             }
 
             // Queue EOF in the stream if needed. All other possible results are already handled above.
             if (io_result == detail::AsyncIoResult::end_of_stream)
-                stream.async_state_win.value.queued_result = std::size_t(-1);
+                slot->stream.async_state_win.value.queued_result = std::size_t(-1);
 
             return ret;
         }
@@ -6767,24 +6788,32 @@ namespace em::Proc
 
             ret.AsyncSlot::operator=(slot->ToPublicSlotDesc(key));
 
+            // Error if already have an active async op.
+            if (slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit)
+            {
+                ret.result = IoResult::error;
+                slot->stream.error_string = "Trying to perform IO while an async IO operation is already in progress on the same stream.";
+                return ret;
+            }
+
             Slot::Stable &stable = *slot->stable;
 
             // If we have a queued result, use that instead of performing any real IO.
-            if (stable.stream.async_state_win.value.queued_result != 0)
+            if (slot->stream.async_state_win.value.queued_result != 0)
             {
-                if (stable.stream.async_state_win.value.queued_result == std::size_t(-1))
+                if (slot->stream.async_state_win.value.queued_result == std::size_t(-1))
                 {
                     ret.result = IoResult::end_of_stream;
                 }
                 else
                 {
                     ret.result = IoResult::ok;
-                    pos += stable.stream.async_state_win.value.queued_result;
+                    pos += slot->stream.async_state_win.value.queued_result;
                     assert(pos <= data.size());
                 }
 
                 // Clean the queued result.
-                stable.stream.async_state_win.value.queued_result = 0;
+                slot->stream.async_state_win.value.queued_result = 0;
                 return ret;
             }
 
@@ -6792,15 +6821,24 @@ namespace em::Proc
             stable.ovl = {}; // Seems to work without this, but probably a good idea.
 
             // Set the operation offset. See the comment on `file_pos_win` for more details.
-            stable.ovl.Offset = DWORD(stable.stream.async_state_win.value.file_pos);
-            stable.ovl.OffsetHigh = DWORD(stable.stream.async_state_win.value.file_pos >> 32);
+            stable.ovl.Offset = DWORD(slot->stream.async_state_win.value.file_pos);
+            stable.ovl.OffsetHigh = DWORD(slot->stream.async_state_win.value.file_pos >> 32);
 
             std::size_t old_pos = pos;
-            ret.result = slot->stable->stream.ReadOrWriteUnbuffered<Read, true>(data, pos, &slot->stable->ovl);
+            ret.result = slot->stream.ReadOrWriteUnbuffered<Read, true>(data, pos, &slot->stable->ovl);
 
             // Update the file position. We also need to do this when receiving an async event.
             assert((ret.result == IoResult::ok) == (pos != old_pos));
-            stable.stream.async_state_win.value.file_pos += pos - old_pos;
+            slot->stream.async_state_win.value.file_pos += pos - old_pos;
+
+            // If the operation went async, update the state accordingly.
+            if (ret.result == IoResult::not_ready)
+            {
+                assert(!(slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit));
+                slot->key_and_data.raw_value |= detail::asynckey_active_async_op_bit;
+
+                state.num_active_async_ops++;
+            }
 
             return ret;
         }
@@ -6810,7 +6848,6 @@ namespace em::Proc
             struct Stable
             {
                 OVERLAPPED ovl{};
-                BasicAsyncIoStream stream;
             };
 
             std::unique_ptr<Stable> stable;
@@ -6819,6 +6856,7 @@ namespace em::Proc
             // Either way we do store the generation counter in here, and some extra bits.
             // When it's not filled, we use the index number for a free list. And also set a "slot is free" bit.
             BasicAsyncKey key_and_data;
+            BasicAsyncIoStream stream;
 
             [[nodiscard]] bool SlotIsFree() const
             {
@@ -6835,7 +6873,7 @@ namespace em::Proc
 
                 return AsyncSlot{
                     .key = resulting_key,
-                    .stream = &stable->stream,
+                    .stream = &stream,
                 };
             }
 
@@ -6856,6 +6894,7 @@ namespace em::Proc
             // Send cancellation request to this stream. Does nothing if no operation is in progress.
             // You can check `IsAsyncOperationTrulyInProgress_Win()` before calling this as an optimization.
             // Not doing it inside this function, because you can share this check between this function and `BlockUntilFinished_Win()`.
+            // This intentionally doesn't touch `asynckey_active_async_op_bit`.
             void SendCancellation_Win()
             {
                 if (!(key_and_data.raw_value & detail::asynckey_active_async_op_bit))
@@ -6863,13 +6902,13 @@ namespace em::Proc
 
                 // Not checking `IsAsyncOperationTrulyInProgress_Win()`. See the comment on this function.
 
-                [[maybe_unused]] bool ok = CancelIoEx(stable->stream.Handle(), &stable->ovl);
+                [[maybe_unused]] bool ok = CancelIoEx(stream.Handle(), &stable->ovl);
                 assert(ok);
             }
 
             // Blocks until the async operation on this stream (if any) finishes.
             // You may want to call `SendCancellation_Win()` before this, and wrap both in a `IsAsyncOperationTrulyInProgress_Win()` check.
-            // This doesn't update the status bits in the slot's `key`.
+            // This intentionally doesn't touch `asynckey_active_async_op_bit`.
             void BlockUntilFinished_Win()
             {
                 // The output parameter is apparently not optional, so need a dummy variable.
@@ -6878,7 +6917,7 @@ namespace em::Proc
                 // Apparently `GetOverlappedResult()` doesn't distinguish between own errors and the underlying IO errors.
                 // So if it returns false, we need to check with `IsAsyncOperationTrulyInProgress_Win()`
                 //   that the underlying operation has actually completed.
-                bool ok = GetOverlappedResult(stable->stream.Handle(), &stable->ovl, &num_bytes_transferred, /*blocking wait:*/true);
+                bool ok = GetOverlappedResult(stream.Handle(), &stable->ovl, &num_bytes_transferred, /*blocking wait:*/true);
 
                 if (!ok && IsAsyncOperationTrulyInProgress_Win())
                 {
@@ -7015,7 +7054,7 @@ namespace em::Proc
             ret.key.raw_value |= stream_kind_bits;
 
             // Save the stream.
-            ret.slot->stable->stream = std::move(stream);
+            ret.slot->stream = std::move(stream);
 
             // Create the IOCP on the first stream insertion.
             // We could do something clever here and merge the branches, but it's easier not to.
@@ -7024,7 +7063,7 @@ namespace em::Proc
                 // Apparently the number of threads controls how many threads can poll the IOCP for completed tasks.
                 // It's not entirely clear from the docs, but apparently the first poll attaches the thread to the IOCP,
                 //   so other threads then can't poll it, even if the original thread is not actively doing it right now.
-                state.iocp_handle = CreateIoCompletionPort(ret.slot->stable->stream.Handle(), nullptr, ret.key.raw_value, /*max num threads:*/1);
+                state.iocp_handle = CreateIoCompletionPort(ret.slot->stream.Handle(), nullptr, ret.key.raw_value, /*max num threads:*/1);
 
                 // Returns null on failure, not `INVALID_HANDLE_VALUE`.
                 if (!state.iocp_handle)
@@ -7038,7 +7077,7 @@ namespace em::Proc
             else
             {
                 // `NumberOfConcurrentThreads` (I'm passing `0` here) should be ignored here, since we passed a non-null `ExistingCompletionPort`.
-                HANDLE result = CreateIoCompletionPort(ret.slot->stable->stream.Handle(), state.iocp_handle, ret.key.raw_value, 0);
+                HANDLE result = CreateIoCompletionPort(ret.slot->stream.Handle(), state.iocp_handle, ret.key.raw_value, 0);
 
                 if (!result)
                 {
@@ -7071,8 +7110,11 @@ namespace em::Proc
             // The type here matches the type of `BasicAsyncKey::raw_value`.
             std::uintptr_t free_slot_index = detail::asynckey_index_mask;
 
-            // How many slots are filled? Between 0 and `slots.size()` inclusive.
+            // Aka `Size()`. This is how many slots are filled. Between 0 and `slots.size()` inclusive.
             std::size_t num_filled_slots = 0;
+
+            // Aka `NumActiveAsyncOps()`. This is how many async operations are active. Between 0 and `num_filled_slots` inclusive.
+            std::size_t num_active_async_ops = 0;
 
             // It doesn't matter if we use `nullptr` or `INVALID_HANDLE_VALUE` here, but this must be consistent with a few other places in this class.
             HANDLE iocp_handle = nullptr;

@@ -1,20 +1,23 @@
-stdout became async
-stderr became async
-stderr became sync
+Initial async ops: 0
+After inserting process: 1
+stdout became async (2 total)
+stderr became async (3 total)
+stderr became sync (2 total)
 stderr message: `Hello`
 stderr message: ` stde`
 stderr message: `rr!`
-stderr became async
-stdout became sync
+stderr became async (3 total)
+stdout became sync (2 total)
 stdout message: `Hello`
 stdout message: ` st`
-stdout became async
-stdout became sync
+stdout became async (3 total)
+stdout became sync (2 total)
 stdout message: `do`
 stdout message: `ut!`
-stdout became async
-stdout became sync
+stdout became async (3 total)
+stdout became sync (2 total)
 stdout EOF
-stderr became sync
+stderr became sync (1 total)
 stderr EOF
 proc EOF
+Remaining async ops: 0
