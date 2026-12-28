@@ -6945,10 +6945,9 @@ namespace em::Proc
 
             Slot &slot = state.slots[i];
 
-            // This is included in `detail::asynckey_stream_kind_mask` below, so this is only an assert.
-            assert(!slot.SlotIsFree());
-
             // Those bits must be equal in the key and in the slot.
+            // Since this includes `asynckey_stream_kind_mask`, it also makes sure that the slot is not free, and has the correct stream type. We
+            //   intentionally don't assert on this, since it causes problems when removing streams with active async ops from a manager.
             static constexpr std::uintptr_t compared_bits = detail::asynckey_generation_counter_mask | detail::asynckey_stream_kind_mask;
 
             if ((slot.key_and_data.raw_value & compared_bits) != (key.raw_value & compared_bits))
