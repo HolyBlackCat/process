@@ -15,7 +15,7 @@ endif
 
 EXT_EXE := $(if $(WINDOWS),.exe)
 
-EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes async_basics async_output
+EXECUTABLES := file_io redirects simple_io scripted_io scripted_pipes async_basics async_output async_input
 # Converts a name of one of the text executables (one of `EXECUTABLES`) to a path to it.
 override exe_name = $(OUTPUT_DIR)/$1$(EXT_EXE)
 
@@ -260,7 +260,7 @@ test_pipes: $(call exe_name,scripted_pipes) $(call exe_name,scripted_io)
 
 test_async: TEST_DIR := $(OUTPUT_DIR)/test_async
 test_async: stdout := $(TEST_DIR)/async_stdout.txt
-test_async: $(call exe_name,async_basics) $(call exe_name,async_output) $(call exe_name,scripted_io)
+test_async: $(call exe_name,async_basics) $(call exe_name,async_output) $(call exe_name,async_input) $(call exe_name,scripted_io)
 	mkdir -p $(call quote,$(TEST_DIR))
 
 	# Basics.
@@ -279,6 +279,11 @@ test_async: $(call exe_name,async_basics) $(call exe_name,async_output) $(call e
 	$(call exe_name,async_output) 200 -- $(call exe_name,scripted_io) wait 100 use_stderr write "Hello stderr!" wait 100 use_stdout write "Hello st" wait 100 write "dout!" >$(stdout)
 	$(if $(WINE),dos2unix $(stdout))
 	diff $(stdout) test/async_output_2_closing_handle_ref1.txt || diff $(stdout) test/async_output_2_closing_handle_ref2.txt
+
+	# Input:
+	$(call exe_name,async_input) -- $(call exe_name,scripted_io) wait 100 read long >$(stdout)
+	$(if $(WINE),dos2unix $(stdout))
+	diff $(stdout) test/async_input_ref.txt
 
 ifneq ($(WINDOWS),)
 .PHONY: test_win_arg_escaping

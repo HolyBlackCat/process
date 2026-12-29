@@ -6539,14 +6539,14 @@ namespace em::Proc
             return ReadOrWriteUnbuffered<true>(key, data, pos);
         }
         // Same but for writes.
-        [[nodiscard]] AsyncResult WriteUnbuffered(AsyncInputKey key, std::span<const char> data, std::size_t &pos)
+        [[nodiscard]] AsyncResult WriteUnbuffered(AsyncOutputKey key, std::span<const char> data, std::size_t &pos)
         {
             return ReadOrWriteUnbuffered<false>(key, data, pos);
         }
 
         // Returns a stored stream with additional information.
         // The result will be falsey if the key is invalid.
-        [[nodiscard]] AsyncSlot Get(AsyncInputKey key) const
+        [[nodiscard]] AsyncSlot Get(BasicAsyncKey key) const
         {
             if (const Slot *opt = GetSlotByKey(key))
                 return opt->ToPublicSlotDesc(key);

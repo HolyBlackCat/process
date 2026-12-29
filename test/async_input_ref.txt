@@ -1,0 +1,5 @@
+became async (1 total)
+became sync (0 total)
+First write processed 78889/78889 bytes
+closing the stream from our side
+Remaining async ops: 0

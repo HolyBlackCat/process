@@ -51,8 +51,8 @@ int main(int, char **argv)
     proc.ThrowError();
 
     em::Proc::AsyncManager m;
-    em::Proc::AsyncInputKey out_key = m.Add(std::move(out));
-    em::Proc::AsyncInputKey err_key = m.Add(std::move(err));
+    em::Proc::AsyncInputKey key_out = m.Add(std::move(out));
+    em::Proc::AsyncInputKey key_err = m.Add(std::move(err));
     std::cout << "Initial async ops: " << m.NumActiveAsyncOps() << '\n';
     em::Proc::AsyncProcessStreamResult proc_res = m.AddProcessStream(std::move(proc_stream));
     std::cout << "After inserting process: " << m.NumActiveAsyncOps() << '\n';
@@ -61,8 +61,8 @@ int main(int, char **argv)
     m.ThrowError();
 
     std::string stream_names[2];
-    stream_names[out_key.Index()] = "stdout";
-    stream_names[err_key.Index()] = "stderr";
+    stream_names[key_out.Index()] = "stdout";
+    stream_names[key_err.Index()] = "stderr";
 
     struct InputStreamEntry
     {
@@ -123,15 +123,15 @@ int main(int, char **argv)
         }
     };
 
-    HandleStream(out_key);
-    HandleStream(err_key);
+    HandleStream(key_out);
+    HandleStream(key_err);
 
     if (stderr_close_delay >= 0)
     {
         if (stderr_close_delay > 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(stderr_close_delay));
 
-        m.Remove(err_key);
+        m.Remove(key_err);
 
         std::cout << "After removing element: " << m.NumActiveAsyncOps() << '\n';
     }
