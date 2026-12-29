@@ -1,12 +1,48 @@
+// Usage:  async_output [stderr_closure_delay_ms] -- argv...
+// Starts program `argv...` with async pipes attached to `stdout` and `stderr`, and also with a process stream attached to it,
+//   and logs everything that happens to those pipes.
+// If `stderr_closure_delay_ms` is specified, then sleeps this much after the initial IO, then closes the `stderr` pipe (not closing it
+//   if this parameter is not specified).
+
 #include <em/process.hpp>
+
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
 
 int main(int, char **argv)
 {
+    argv++;
+
+    auto ConsumeArg = [&]() -> std::string_view
+    {
+        if (!*argv)
+            throw std::runtime_error("Not enough arguments.");
+        return std::string_view(*argv++);
+    };
+
+    int stderr_close_delay = -1;
+
+    std::string_view arg = ConsumeArg();
+    if (arg != "--")
+    {
+        if (arg.empty() || arg.size() > 4 || !std::all_of(arg.begin(), arg.end(), [](char ch){return ch >= '0' && ch <= '9';}))
+            throw std::runtime_error("The argument must be a number of milliseconds, 1 to 4 digits.");
+        stderr_close_delay = std::atoi(arg.data());
+
+        arg = ConsumeArg();
+    }
+
+    if (arg != "--")
+        throw std::runtime_error("Expected `--`, possibly after the `stderr` closure delay.");
+
     em::Proc::AsyncInputStream out, err;
 
     em::Proc::Params params;
-    params.command = argv + 1;
+    params.command = argv;
     em::Proc::MakePipe(params.stream_stdout, out);
     em::Proc::MakePipe(params.stream_stderr, err);
 
@@ -89,6 +125,16 @@ int main(int, char **argv)
 
     HandleStream(out_key);
     HandleStream(err_key);
+
+    if (stderr_close_delay >= 0)
+    {
+        if (stderr_close_delay > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(stderr_close_delay));
+
+        m.Remove(err_key);
+
+        std::cout << "After removing element: " << m.NumActiveAsyncOps() << '\n';
+    }
 
     for (auto e : m.GetEvents(-1))
     {

@@ -1,0 +1,15 @@
+Initial async ops: 0
+After inserting process: 1
+stdout became async (2 total)
+stderr became async (3 total)
+After removing element: 2
+stdout became sync (1 total)
+stdout message: `Hello`
+stdout message: ` st`
+stdout became async (2 total)
+stdout became sync (1 total)
+stdout message: `do`
+stdout message: `ut!`
+stdout EOF
+proc EOF
+Remaining async ops: 0

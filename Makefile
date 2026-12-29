@@ -266,10 +266,19 @@ test_async: $(call exe_name,async_basics) $(call exe_name,async_output) $(call e
 	# Basics.
 	$(call exe_name,async_basics)
 
-	# Output.
-	$(call exe_name,async_output) $(call exe_name,scripted_io) wait 100 use_stderr write "Hello stderr!" wait 100 use_stdout write "Hello st" wait 100 write "dout!" >$(stdout)
+	# Output:
+	# * Simple.
+	$(call exe_name,async_output) -- $(call exe_name,scripted_io) wait 100 use_stderr write "Hello stderr!" wait 100 use_stdout write "Hello st" wait 100 write "dout!" >$(stdout)
 	$(if $(WINE),dos2unix $(stdout))
-	diff $(stdout) test/async_output_ref1.txt || diff $(stdout) test/async_output_ref2.txt
+	diff $(stdout) test/async_output_1_ref1.txt || diff $(stdout) test/async_output_1_ref2.txt
+	# * Closing a stream while an async operation on it is active.
+	$(call exe_name,async_output) 0 -- $(call exe_name,scripted_io) wait 100 use_stderr write "Hello stderr!" wait 100 use_stdout write "Hello st" wait 100 write "dout!" >$(stdout)
+	$(if $(WINE),dos2unix $(stdout))
+	diff $(stdout) test/async_output_2_closing_handle_ref1.txt || diff $(stdout) test/async_output_2_closing_handle_ref2.txt
+	# * Closing a stream while an async operation on it is considered active, but has actually already finished.
+	$(call exe_name,async_output) 200 -- $(call exe_name,scripted_io) wait 100 use_stderr write "Hello stderr!" wait 100 use_stdout write "Hello st" wait 100 write "dout!" >$(stdout)
+	$(if $(WINE),dos2unix $(stdout))
+	diff $(stdout) test/async_output_2_closing_handle_ref1.txt || diff $(stdout) test/async_output_2_closing_handle_ref2.txt
 
 ifneq ($(WINDOWS),)
 .PHONY: test_win_arg_escaping
