@@ -654,14 +654,6 @@ namespace em::Proc
             return ret;
         }
 
-        [[nodiscard]] auto &&UnderlyingString(auto &&str)
-        {
-            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(str)>, NativeString>)
-                return decltype(str)(str).native;
-            else
-                return decltype(str)(str);
-        }
-
         // Stores either a non-owning `Char *` (which may or may not be const!) or an owning `std::basic_string<std::remove_const_t<Char>>`.
         // NOTE: The two variants with `String = const ??;` have the public typedefs `MaybeOwningString` and `MaybeOwningNativeString`.
         template <typename Char>
@@ -983,7 +975,7 @@ namespace em::Proc
                     error,
                     lang,
                     // When `FORMAT_MESSAGE_ALLOCATE_BUFFER` is specfieid, this parameter changes meaning from `wchar_t *` to `wchar_t **`, so the manual says we need the cast.
-                    (wchar_t *)&guard.message,
+                    reinterpret_cast<wchar_t *>(&guard.message),
                     // Output buffer size. When `FORMAT_MESSAGE_ALLOCATE_BUFFER` is specified, it instead means the minimum amount of memory to allocate in the result, so 0 is fine.
                     0,
                     nullptr
@@ -1013,13 +1005,14 @@ namespace em::Proc
     // Ugh. I might simplify all those to `NativeString` one day.
 
     // Similar to `NativeString`, but can also store non-owning pointers (use constructors with `em::Proc::non_owning` tag).
-    // You're not really intended to create instances of this in user code, prefer `class NativeString`. You can think of this class as of a `NativeString` equivalent.
+    // You're not really intended to create instances of this in user code (except to pass them to our API), prefer `class NativeString`.
+    // You can think of this class as of a `NativeString` equivalent.
     using MaybeOwningNativeString = detail::MaybeOwningMaybeMutString<const NativeChar>;
     // This variant wants the pointer to be non-const, and is forced to copy if you give it a const pointer. You don't need to worry about this.
     using MaybeOwningMutNativeString = detail::MaybeOwningMaybeMutString<NativeChar>;
 
     // Similar to `std::string`, but can also store non-owning pointers (use constructors with `em::Proc::non_owning` tag).
-    // You're not really intended to create instances of this in user code.
+    // You're not really intended to create instances of this in user code (except to pass them to our API).
     // Unlike `MaybeOwningNativeString`, this stores a narrow string and can't be constructed from a wide string directly.
     using MaybeOwningString = detail::MaybeOwningMaybeMutString<const char>;
 
