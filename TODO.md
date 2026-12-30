@@ -1,7 +1,5 @@
 Does AsyncManager need a dense list of keys even on Windows, so the user can iterate over them?
 
-Should `AsyncManager::{ReadUnbuffered,WriteUnbuffered}` also return a stream pointer?
-
 
 
 Exception safety review?
@@ -23,7 +21,12 @@ Compilation tests:
     with and without EM_PROC_CAN_DETECT_CORE_DUMPS
 
 
-* Async waiting for process termination: jobs (with IOCP) on Windows, fdpid_open on Linux if supported and enabled, dummy pipes on POSIX otherwise
+
+Throwing and non-throwing versions of functions. (Tags as first arguments, both versions require tag?)
+
+
+
+* Async waiting for process termination: ~~jobs (with IOCP)~~ dummy pipes on Windows, fdpid_open on Linux if supported and enabled, dummy pipes on POSIX otherwise
 
 
 

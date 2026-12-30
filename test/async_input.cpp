@@ -64,7 +64,9 @@ int main(int, char **argv)
                 if (std::exchange(first_write, false) && result.result == em::Proc::IoResult::ok)
                 {
                     // Huh. On Windows (on Wine at least) this seems to send all bytes at once, even though they shouldn't fit into a pipe buffer.
-                    // Must be sent directly to the target process, fancy.
+                    // That's even if the target process reads one byte first, and then the rest (which should block direct transfer to that process
+                    //   without a buffer).
+                    // Very mysterious.
                     std::cout << "First write processed " << pos << "/" << str.size() << " bytes\n";
                 }
                 break;
