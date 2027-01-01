@@ -1,4 +1,7 @@
-Does AsyncManager need a dense list of keys even on Windows, so the user can iterate over them?
+
+
+Throwing and non-throwing versions of functions. (Tags as first arguments, both versions require tag?)
+    The `if (HasError())` at the beginning of functions also has to throw, when enabled.
 
 
 
@@ -6,6 +9,10 @@ Exception safety review?
 
 Function to apply all process settings at once, to be called at startup.
 Do we still want to remove the error messageboxes?
+
+
+
+in debug mode, the pointers inside of vectors are at a wrong offset! (on msvc stl when iter_debug_lvl>0, and on libstdc++ when _GLIBCXX_DEBUG)
 
 
 Document racy scenarios:
@@ -20,9 +27,6 @@ Compilation tests:
     with and without EM_PROC_HAVE_PIPE2
     with and without EM_PROC_CAN_DETECT_CORE_DUMPS
 
-
-
-Throwing and non-throwing versions of functions. (Tags as first arguments, both versions require tag?)
 
 
 

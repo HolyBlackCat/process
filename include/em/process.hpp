@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cassert>
 #include <chrono> // For `std::this_thread::sleep_for()`, to pass the duration.
-#include <cinttypes>
 #include <compare>
 #include <concepts>
 #include <cstddef>
@@ -40,6 +39,7 @@
 
 #ifdef _WIN32
 
+#include <cinttypes>
 #pragma push_macro("NOMINMAX")
 #pragma push_macro("WIN32_LEAN_AND_MEAN")
 #define NOMINMAX 1 // Using `1` instead of empty to avoid redefinition warnings on GCC, since some MinGW internals also define this.
@@ -53,6 +53,7 @@
 #include <cstring> // For `std::strerror()`.
 #include <dirent.h>
 #include <fcntl.h> // For `fcntl()`.
+#include <poll.h>
 #include <signal.h> // For `sigaction()`.
 #include <spawn.h> // For `posix_spawn()` and friends.
 #include <sys/types.h> // For `pid_t`.
@@ -612,7 +613,6 @@ namespace em::Proc
         concept Deduce = false;
 
 
-        #ifdef _WIN32
         template <typename T>
         struct ResetOnMove
         {
@@ -638,7 +638,6 @@ namespace em::Proc
                 return *this;
             }
         };
-        #endif
 
 
         // Returns the array size for `argv`-style arrays.
@@ -1681,6 +1680,7 @@ namespace em::Proc
 
             #else
 
+          retry:
             auto result = [&]{
                 if constexpr (Read)
                     return read(Handle(), data.data() + pos, remaining_size);
@@ -1691,6 +1691,12 @@ namespace em::Proc
             int errno_copy = 0;
             if (result < 0)
                 errno_copy = errno;
+
+            // `EINTR` indicates that we should retry.
+            // Apparently it can sometimes happen on blocking operations, if they are interrupted by a caught signal,
+            //   and the handler was installed without `SA_RESTART`.
+            if (errno_copy == EINTR)
+                goto retry; // >:3
 
             // Just in case, protect against `write()` returning zero. This should never happen.
             if constexpr (!Read)
@@ -1938,14 +1944,15 @@ namespace em::Proc
         #endif
 
       protected:
-        #ifdef _WIN32
         struct State
         {
+            #ifdef _WIN32
             // The offset into the handle. We increment it when reading/writing.
             // This is a bit sketchy, but hear me out. For pipes and for output files in append mode, this does nothing.
             // And for input files and non-append output files this is necessary.
             // This is a tiny bit wasteful, since most of our async streams are pipes, but very convenient.
             std::uint64_t file_pos = 0;
+            #endif
 
             // If not zero, this acts as a hardcoded result the next time someone tries to interact with this file.
             // `0` means nothing is stored.
@@ -1957,7 +1964,6 @@ namespace em::Proc
         detail::ResetOnMove<State> async_state_win;
 
         friend class AsyncManager;
-        #endif
     };
 
     // Async input stream.
@@ -2353,11 +2359,11 @@ namespace em::Proc
 
         #else
         // Ignore sigpipe if the settings allow it. We need to do it somewhere, and doing it on write sounds wasteful, so do it here.
-        // Hopeflly the user doesn't bring their own pipe, bypassing this function.
+        // Hopefully the user doesn't bring their own pipe, bypassing this function.
         if (const auto &error = detail::MaybeIgnoreSigpipeOnceIfDefaulted())
         {
-            read = {error_message, *error};
-            write = {error_message, *error};
+            read_base = {error_message, *error};
+            write_base = {error_message, *error};
             return false;
         }
 
@@ -2378,15 +2384,15 @@ namespace em::Proc
         )
         {
             // Failure.
-            read = {error_message, std::string("`pipe()` failed: ") + std::strerror(errno) + '.'};
-            write = {error_message, read.ErrorMessage()};
+            read_base = {error_message, std::string("`pipe()` failed: ") + std::strerror(errno) + '.'};
+            write_base = {error_message, read_base.ErrorMessage()};
             return false;
         }
         else
         {
             // Pipe created successfully.
-            read = {take_ownership, read_write_handles[0]};
-            write = {take_ownership, read_write_handles[1]};
+            read_base = {take_ownership, read_write_handles[0]};
+            write_base = {take_ownership, read_write_handles[1]};
         }
         #endif
 
@@ -2398,22 +2404,22 @@ namespace em::Proc
 
             if (!bool(read_inheritable))
             {
-                read.SetInheritable(Inherit::no);
-                if (read.HasError())
+                read_base.SetInheritable(Inherit::no);
+                if (read_base.HasError())
                 {
                     // Copy the error message to the other handle.
-                    write = {error_message, read.ErrorMessage()};
+                    write_base = {error_message, read_base.ErrorMessage()};
                     return false;
                 }
             }
 
             if (!bool(write_inheritable))
             {
-                write.SetInheritable(Inherit::no);
-                if (write.HasError())
+                write_base.SetInheritable(Inherit::no);
+                if (write_base.HasError())
                 {
                     // Copy the error message to the other handle.
-                    read = {error_message, write.ErrorMessage()};
+                    read_base = {error_message, write_base.ErrorMessage()};
                     return false;
                 }
             }
@@ -2699,17 +2705,12 @@ namespace em::Proc
 
         int handle = open(
             filename.GetPointer(),
-            // Here always pass append. Firstly it's simpler than manually seeking to the end of file, and secondly I hope it'll give better behavior if multiple processes open the same file (if that's legal in the first place?).
-            std::visit(detail::Overload{
-                [](const InputStream &)
-                {
-                    return O_RDONLY;
-                },
-                [&](const OutputStream &)
-                {
-                    return output_file_desc.ToOpenFlags_Posix();
-                }
-            }, target) | (!bool(inheritable) * O_CLOEXEC),
+            (
+                is_output
+                ? output_file_desc.ToOpenFlags_Posix()
+                : O_RDONLY
+            ) |
+            (!bool(inheritable) * O_CLOEXEC),
             // This `...` parameter is unused if `O_CREAT` is not passed, but it's easier to pass unconditionally.
             // Calling it when `output_file_desc` is default-constructed (so for input streams) should be fine too.
             output_file_desc.ToOpenPermissions_Posix()
@@ -6103,28 +6104,33 @@ namespace em::Proc
 
     namespace detail
     {
-        // `std::uintptr_t` type in those must be synced with the type of `BasicAsyncKey::raw_value`.
+        // On Windows the size of this is capped to `std::uintptr_t`, because that's the "completion key" type used by IOCP.
+        // Though that's not a strict requirement, as we could smuggle more data through IOCP by putting it next to the `OVERLAPPED` structs,
+        //   and then doing some pointer math.
+        using asynckey_type = std::uint32_t;
+
+        using asynckey_generation_type = std::uint16_t;
 
         // How many bits in `raw_value` to skip to get to the generation counter.
         // The subtracted value here must be synced with the number of bytes in `BasicAsyncKey::GenerationCounterType`.
-        inline constexpr std::uintptr_t asynckey_generation_counter_offset = (sizeof(std::uintptr_t) - 2) * 8;
+        inline constexpr asynckey_type asynckey_generation_counter_offset = (sizeof(asynckey_type) - sizeof(asynckey_generation_type)) * 8;
         // The mask of the generation counter. This fills some
-        inline constexpr std::uintptr_t asynckey_generation_counter_mask = -(std::uintptr_t(1) << asynckey_generation_counter_offset);
+        inline constexpr asynckey_type asynckey_generation_counter_mask = -(asynckey_type(1) << asynckey_generation_counter_offset);
 
         // If this bit is set, we think an async operation on this stream is in progress.
         // This can get stale and remain true after the operation finishes, until we check for it.
         // This should never appear in keys returned to the user.
-        inline constexpr std::uintptr_t asynckey_active_async_op_bit = std::uintptr_t(1) << (asynckey_generation_counter_offset - 1);
+        inline constexpr asynckey_type asynckey_active_async_op_bit = asynckey_type(1) << (asynckey_generation_counter_offset - 1);
 
         // The two bits used to represent the stream kind (input, output, process).
         // If those bits are unset, the slot is free.
-        inline constexpr std::uintptr_t asynckey_stream_kind_mask     = std::uintptr_t(0b11) << (asynckey_generation_counter_offset - 3);
-        inline constexpr std::uintptr_t asynckey_stream_kind_input    = std::uintptr_t(0b01) << (asynckey_generation_counter_offset - 3);
-        inline constexpr std::uintptr_t asynckey_stream_kind_output   = std::uintptr_t(0b10) << (asynckey_generation_counter_offset - 3);
-        inline constexpr std::uintptr_t asynckey_stream_kind_process  = std::uintptr_t(0b11) << (asynckey_generation_counter_offset - 3);
+        inline constexpr asynckey_type asynckey_stream_kind_mask     = asynckey_type(0b11) << (asynckey_generation_counter_offset - 3);
+        inline constexpr asynckey_type asynckey_stream_kind_input    = asynckey_type(0b01) << (asynckey_generation_counter_offset - 3);
+        inline constexpr asynckey_type asynckey_stream_kind_output   = asynckey_type(0b10) << (asynckey_generation_counter_offset - 3);
+        inline constexpr asynckey_type asynckey_stream_kind_process  = asynckey_type(0b11) << (asynckey_generation_counter_offset - 3);
 
         // The mask for bits that represent the index (this excludes the generation counter and the free slot bit).
-        inline constexpr std::uintptr_t asynckey_index_mask = (std::uintptr_t(1) << (asynckey_generation_counter_offset - 3)) - 1;
+        inline constexpr asynckey_type asynckey_index_mask = (asynckey_type(1) << (asynckey_generation_counter_offset - 3)) - 1;
 
         // Check that all the masks/bits for `asynckey` above are sane (not overlapping). This is a best effort check.
         static_assert(
@@ -6134,34 +6140,37 @@ namespace em::Proc
                 asynckey_stream_kind_mask ^
                 asynckey_index_mask
             )
-            == std::uintptr_t(-1)
+            == asynckey_type(-1)
         );
 
-        #ifdef _WIN32
         // When need to perform async reads on the dummy pipes that are used to track process termination.
         // This variable is the target buffer for those reads.
         inline char dummy_pipe_read_target;
-        #else
-        #error hmm
-        #endif
     }
 
     // When you add an IO stream to `AsyncManager`, you get this key in return, that can then be used to manipulate the stream inside of `AsyncManager`.
     // This is a base class for such keys. See `AsyncInputKey`, `AsyncOutputKey` below.
     struct BasicAsyncKey
     {
+        // The underlying value of the key has this type. `.Index()` also returns this type.
+        // Must not change the definition of this typedef. Change the target detail typedef instead.
+        using UnderlyingType = detail::asynckey_type;
+        // `GenerationCounter()` returns this type.
+        // Must not change the definition of this typedef. Change the target detail typedef instead.
+        using GenerationCounterType = detail::asynckey_generation_type;
+
         [[nodiscard]] constexpr BasicAsyncKey() {}
 
         // Returns false if this is a default-constructed instance.
         [[nodiscard]] explicit operator bool() const
         {
-            return raw_value != std::uintptr_t(-1);
+            return raw_value != detail::asynckey_type(-1);
         }
 
         [[nodiscard]] friend bool operator==(BasicAsyncKey, BasicAsyncKey) = default;
 
         // An index value. Those are always less than `AsyncManager::Capacity()`, so you can use them to index into your own arrays.
-        [[nodiscard]] std::size_t Index() const
+        [[nodiscard]] UnderlyingType Index() const
         {
             assert(*this);
             return raw_value & detail::asynckey_index_mask;
@@ -6174,11 +6183,6 @@ namespace em::Proc
         // Does this key point to a process stream?
         [[nodiscard]] bool IsProcess() const {return (raw_value & detail::asynckey_stream_kind_mask) == detail::asynckey_stream_kind_process;}
 
-        // Mainly for internal use.
-        // This many higher bits in `raw_value` store the generation counter, while the rest are the index.
-        // We could use an arbitrary number of bits for it, but it's nicer when it matches a specific type.
-        using GenerationCounterType = std::uint16_t;
-
         // Mainly for internal use. The generation counter corresponding to this index.
         // Incrementing this makes the keys unique when we reuse indices.
         [[nodiscard]] GenerationCounterType GenerationCounter() const
@@ -6188,11 +6192,7 @@ namespace em::Proc
         }
 
         // Accessing this directly isn't useful. We do it for internal purposes.
-        // The size of this on Windows is made to match the size of the argument `CompletionKey` of `CreateIoCompletionPort()`.
-        // It's not strictly necessary. We could smuggle more data by placing it next to the `OVERLAPPED` struct and doing some pointer arithmetic,
-        //   but passing it through `CompletionKey` is a tiny bit easier.
-        // And on POSIX, we just use the same type for consistency with Windows.
-        std::uintptr_t raw_value = std::uintptr_t(-1);
+        UnderlyingType raw_value = UnderlyingType(-1);
     };
 
     // Represents an `AsyncInputStream` stored in a `AsyncManager`.
@@ -6329,6 +6329,7 @@ namespace em::Proc
 
         ~AsyncManager()
         {
+            #ifdef _WIN32
             if (state.iocp_handle)
             {
                 // Send cancellation events to streams that have async operations in progress.
@@ -6366,6 +6367,7 @@ namespace em::Proc
                 [[maybe_unused]] bool ok = CloseHandle(state.iocp_handle);
                 assert(ok);
             }
+            #endif
         }
 
         // Inserts (moves) a new stream into the manager. You get back a key describing the stream.
@@ -6491,7 +6493,7 @@ namespace em::Proc
             }
 
             // Increment generation counter. I decided to do it on removal only, and not on insertion. This nicely makes 0 the initial generation.
-            slot->key_and_data.raw_value += std::uintptr_t(1) << detail::asynckey_generation_counter_offset;
+            slot->key_and_data.raw_value += detail::asynckey_type(1) << detail::asynckey_generation_counter_offset;
 
             // Mark as free, by removing the stream kind.
             slot->key_and_data.raw_value &= ~detail::asynckey_stream_kind_mask;
@@ -6564,7 +6566,12 @@ namespace em::Proc
         // How many streams are currently waiting for an async event. Between 0 and `Size()`, inclusive.
         [[nodiscard]] std::size_t NumActiveAsyncOps() const
         {
+            #ifdef _WIN32
             return state.num_active_async_ops;
+            #else
+            assert(state.poll_array.size() == state.poll_to_slot_indices.size());
+            return state.poll_array.size();
+            #endif
         }
 
         // Tries to get a single async event.
@@ -6592,11 +6599,13 @@ namespace em::Proc
             if (HasError())
                 return ret;
 
-            if (!state.iocp_handle)
-                return ret; // This is a null instance (no streams are attached yet), nothing to do. This is not an error.
-
             if (NumActiveAsyncOps() == 0)
                 return ret; // The instance isn't null, but all streams were removed from it. Nothing to do, and this also isn't an error.
+
+            #ifdef _WIN32
+
+            if (!state.iocp_handle)
+                return ret; // This is a null instance (no streams are attached yet), nothing to do. This is not an error.
 
           retry:
             DWORD num_bytes_transferred = 0;
@@ -6616,12 +6625,20 @@ namespace em::Proc
                 return ret;
             }
 
+            // Complain if `completion_key` (which is `std::uintptr_t`) doesn't fit into our 32-bit type.
+            if (ULONG_PTR(detail::asynckey_type(completion_key)) != completion_key)
+            {
+                error_string = "`GetQueuedCompletionStatus()` returned a completion key that we consider out-of-range: " + std::to_string(completion_key) + ".";
+                return ret;
+            }
+
             // We have an event!
 
-            // Assert that the reported key doesn't have any weird bits set.
-            assert(!(completion_key & detail::asynckey_active_async_op_bit));
+            ret.key.raw_value = detail::asynckey_type(completion_key);
 
-            ret.key.raw_value = completion_key;
+            // Assert that the reported key doesn't have any weird bits set.
+            assert(!(ret.key.raw_value & detail::asynckey_active_async_op_bit));
+
             Slot *slot = GetSlotByKey(ret.key);
             if (!slot)
             {
@@ -6687,6 +6704,40 @@ namespace em::Proc
             // Queue EOF in the stream if needed. All other possible results are already handled above.
             if (io_result == detail::AsyncIoResult::end_of_stream)
                 slot->stream.async_state_win.value.queued_result = std::size_t(-1);
+
+            #else
+
+            assert(state.poll_index < state.poll_array.size());
+            if (state.poll_index == 0)
+            {
+                // This means we need a new poll. Otherwise we just return a queued result.
+
+              retry:
+                // For me the comment on `poll()` says to pass specifically `-1` for an infinite wait. Maybe any negative numbers,
+                //   but forcing -1 myself just in case.
+                int poll_result = poll(state.poll_array.data(), state.poll_array.size(), wait_ms < 0 ? -1 : wait_ms);
+
+                if (poll_result < 0)
+                {
+                    int errno_copy = errno;
+
+                    // `EINTR` indicates that we need to retry.
+                    // In theory, we could recalculate `wait_ms`, but I can't be arsed.
+                    if (errno_copy == EINTR)
+                        goto retry
+
+                    #error report error
+                }
+
+
+
+            }
+
+            const pollfd &ret_pollfd = state.poll_array[state.poll_index++];
+            if (state.poll_index == state.poll_array.size())
+                state.poll_index = 0; // We have consumed the entire array.
+
+            #endif
 
             return ret;
         }
@@ -6830,7 +6881,26 @@ namespace em::Proc
                 assert(!(slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit));
                 slot->key_and_data.raw_value |= detail::asynckey_active_async_op_bit;
 
+                #ifdef _WIN32
                 state.num_active_async_ops++;
+                #else
+                struct Guard
+                {
+                    AsyncManager *self = nullptr;
+
+                    ~Guard()
+                    {
+                        if (self)
+                            self->poll_array.pop_back();
+                    }
+                };
+                Guard guard{this}; // Ugh, exception safety.
+
+                state.poll_array.push_back({.fd = slot->stream.Handle(), .events = Read ? POLLIN : POLLOUT, .revents = 0});
+                state.poll_to_slot_indices.push_back(key.Index());
+
+                guard.self = nullptr;
+                #endif
             }
 
             return ret;
@@ -6838,16 +6908,26 @@ namespace em::Proc
 
         struct Slot
         {
+            #ifdef _WIN32
             struct Stable
             {
                 OVERLAPPED ovl{};
             };
 
             std::unique_ptr<Stable> stable;
+            #endif
 
-            // When the slot is filled, we ignore the index in this on Windows. And on POSIX it's a dense index.
-            // Either way we do store the generation counter in here, and some extra bits.
-            // When it's not filled, we use the index number for a free list. And also set a "slot is free" bit.
+            // When the slot is filled, this stores:
+            // * Generation counter.
+            // * Async bit, if an async operation is active.
+            // * Non-zero stream type.
+            // * The index is unused and zeroed on Windows. On POSIX, it's all ones by default, or a dense index into `poll_array` if an async
+            //   operation is active.
+            // When the slot is free, this stores:
+            // * Generation counter.
+            // * Async bit is zero.
+            // * Stream type is zero (this is how we confirm that the slot is free).
+            // * The index is used as a free list, with all ones in the final slot.
             BasicAsyncKey key_and_data;
             BasicAsyncIoStream stream;
 
@@ -6941,7 +7021,7 @@ namespace em::Proc
             // Those bits must be equal in the key and in the slot.
             // Since this includes `asynckey_stream_kind_mask`, it also makes sure that the slot is not free, and has the correct stream type. We
             //   intentionally don't assert on this, since it causes problems when removing streams with active async ops from a manager.
-            static constexpr std::uintptr_t compared_bits = detail::asynckey_generation_counter_mask | detail::asynckey_stream_kind_mask;
+            static constexpr detail::asynckey_type compared_bits = detail::asynckey_generation_counter_mask | detail::asynckey_stream_kind_mask;
 
             if ((slot.key_and_data.raw_value & compared_bits) != (key.raw_value & compared_bits))
                 return nullptr; // Generation counter mismatch, or stream kind mismatch.
@@ -6963,7 +7043,7 @@ namespace em::Proc
 
         // This is a generic version for any async streams. You normally don't want this one, mainly for internal use.
         // Returns a falsey instsance on failure.
-        [[nodiscard]] AddLowResult AddLow(std::uintptr_t stream_kind_bits, BasicAsyncIoStream &&stream)
+        [[nodiscard]] AddLowResult AddLow(detail::asynckey_type stream_kind_bits, BasicAsyncIoStream &&stream)
         {
             AddLowResult ret;
 
@@ -7006,17 +7086,21 @@ namespace em::Proc
                 state.free_slot_index = ret.slot->key_and_data.raw_value & detail::asynckey_index_mask;
                 #ifdef _WIN32
                 // Zero the index in the slot. We only need to preserve the generation counter.
+                // On POSIX we instead write all ones here (which is handled below),
+                //   and replace that with a dense index when an async operation is active on the slot.
                 ret.slot->key_and_data.raw_value &= ~detail::asynckey_index_mask;
-                #else
-                #error need dense index here
                 #endif
+
+                // We expect some bits to be unset in free slots.
+                assert(ret.slot->SlotIsFree());
+                assert(!(ret.slot->key_and_data.raw_value & detail::asynckey_active_async_op_bit));
             }
             else
             {
                 // We have no free slots, need a new one.
 
                 // The bits outside of the index are left zeroed: free slot bit is false, and the generation is zero.
-                ret.key.raw_value = state.slots.size();
+                ret.key.raw_value = detail::asynckey_type(state.slots.size());
                 if (ret.key.raw_value & ~detail::asynckey_index_mask)
                 {
                     // How did you get an index so large?
@@ -7027,13 +7111,10 @@ namespace em::Proc
                 }
 
                 ret.slot = &state.slots.emplace_back();
-                #ifdef _WIN32
+
                 // Store the generation counter, which is zero. Not storing any index.
-                // Below we also add the stream kind there.
+                // Below we also add other stuff there.
                 ret.slot->key_and_data.raw_value = 0;
-                #else
-                #error need dense index here
-                #endif
 
                 // This can't really be lazy. We'll need it to exist on the first read/write operation, even if it ends up not being delayed.
                 // So no point in being lazy with this.
@@ -7041,9 +7122,13 @@ namespace em::Proc
             }
 
             // Write the slot kind. This also marks the slot as non-free
-            assert(ret.slot->SlotIsFree()); // Check that those bits were zeroed before.
             ret.slot->key_and_data.raw_value |= stream_kind_bits;
             ret.key.raw_value |= stream_kind_bits;
+
+            #ifndef _WIN32
+            // On POSIX, write all ones into the index. This is replaced with dense index when an async operation is active.
+            ret.slot->key_and_data.raw_value |= detail::asynckey_index_mask;
+            #endif
 
             // Save the stream.
             ret.slot->stream = std::move(stream);
@@ -7100,16 +7185,30 @@ namespace em::Proc
             // When this is not `detail::asynckey_index_mask`, there's a free list of slots involved (using the index bits in slots,
             //   with the last one in the chain having those bits set to all ones, i.e. this `detail::asynckey_index_mask`).
             // The type here matches the type of `BasicAsyncKey::raw_value`.
-            std::uintptr_t free_slot_index = detail::asynckey_index_mask;
+            detail::asynckey_type free_slot_index = detail::asynckey_index_mask;
 
             // Aka `Size()`. This is how many slots are filled. Between 0 and `slots.size()` inclusive.
             std::size_t num_filled_slots = 0;
 
-            // Aka `NumActiveAsyncOps()`. This is how many async operations are active. Between 0 and `num_filled_slots` inclusive.
-            std::size_t num_active_async_ops = 0;
 
+            #ifdef _WIN32
             // It doesn't matter if we use `nullptr` or `INVALID_HANDLE_VALUE` here, but this must be consistent with a few other places in this class.
             HANDLE iocp_handle = nullptr;
+
+            // Aka `NumActiveAsyncOps()`. This is how many async operations are active. Between 0 and `num_filled_slots` inclusive.
+            // On POSIX we use `poll_array.size()` instead.
+            std::size_t num_active_async_ops = 0;
+            #else
+            std::vector<pollfd> poll_array;
+
+            // Maps indices in `poll_array` to indices in `slots`.
+            // This should have the same size as `poll_array`.
+            std::vector<detail::asynckey_type> poll_to_slot_indices;
+
+            // This iterates through `poll_array` when `GetSingleEvent()` is called.
+            // Note that erasing
+            std::size_t poll_index = 0;
+            #endif
         };
         State state;
     };

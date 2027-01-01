@@ -1,0 +1,7 @@
+-Iinclude
+-std=c++23
+-Wall
+-Wextra
+-pedantic-errors
+-Wconversion
+-D_GLIBCXX_DEBUG
